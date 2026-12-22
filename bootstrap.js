@@ -1442,6 +1442,170 @@ function closePopover() {
 	openPopover = null;
 }
 
+const POPOVER_STYLE_ID = "tfm-popover-style";
+const POPOVER_CSS = `
+#tfm-popover {
+	--tfm-bg: var(--material-toolbar, #ffffff);
+	--tfm-fg: var(--fill-primary, #1c1e21);
+	--tfm-muted: color-mix(in srgb, currentColor 58%, transparent);
+	--tfm-surface: color-mix(in srgb, currentColor 5%, transparent);
+	--tfm-surface-hover: color-mix(in srgb, currentColor 9.5%, transparent);
+	--tfm-border: color-mix(in srgb, currentColor 12%, transparent);
+	--tfm-border-strong: color-mix(in srgb, currentColor 20%, transparent);
+	--tfm-shadow: 0 12px 32px rgba(0, 0, 0, 0.18), 0 1px 3px rgba(0, 0, 0, 0.08);
+	--tfm-accent: #2563eb;
+	--tfm-accent-bg: rgba(37, 99, 235, 0.13);
+	--tfm-accent-fg: #1d4ed8;
+	--tfm-danger: #dc2626;
+	--tfm-danger-bg: rgba(220, 38, 38, 0.09);
+	position: fixed;
+	width: 336px;
+	max-height: 82vh;
+	overflow-y: auto;
+	z-index: 99999;
+	background: var(--tfm-bg);
+	color: var(--tfm-fg);
+	border: 1px solid var(--tfm-border);
+	border-radius: 12px;
+	box-shadow: var(--tfm-shadow);
+	font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+	font-size: 12.5px;
+	line-height: 1.4;
+	box-sizing: border-box;
+}
+@media (prefers-color-scheme: dark) {
+	#tfm-popover {
+		--tfm-bg: var(--material-toolbar, #26272b);
+		--tfm-fg: var(--fill-primary, #f1f3f5);
+		--tfm-shadow: 0 14px 36px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.3);
+		--tfm-accent: #3b82f6;
+		--tfm-accent-bg: rgba(59, 130, 246, 0.22);
+		--tfm-accent-fg: #93c5fd;
+		--tfm-danger: #f87171;
+		--tfm-danger-bg: rgba(248, 113, 113, 0.14);
+	}
+}
+#tfm-popover *, #tfm-popover *::before, #tfm-popover *::after { box-sizing: border-box; }
+#tfm-popover .tfm-sec { padding: 11px 14px; border-bottom: 1px solid var(--tfm-border); }
+#tfm-popover .tfm-sec:last-child { border-bottom: none; }
+#tfm-popover .tfm-row-between { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#tfm-popover .tfm-muted { color: var(--tfm-muted); }
+#tfm-popover .tfm-tabular { font-variant-numeric: tabular-nums; }
+#tfm-popover .tfm-btn {
+	display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+	padding: 5px 9px; border-radius: 7px; border: 1px solid var(--tfm-border-strong);
+	background: var(--tfm-surface); color: var(--tfm-fg); font-size: 12px; font-weight: 500;
+	white-space: nowrap; cursor: pointer; font-family: inherit; line-height: 1.25;
+	transition: background 120ms ease, border-color 120ms ease;
+}
+#tfm-popover .tfm-btn:hover:not(:disabled) { background: var(--tfm-surface-hover); }
+#tfm-popover .tfm-btn:disabled { opacity: 0.48; cursor: default; }
+#tfm-popover .tfm-btn-primary {
+	background: var(--tfm-accent); border-color: transparent; color: #ffffff; font-weight: 600;
+}
+#tfm-popover .tfm-btn-primary:hover:not(:disabled) { background: var(--tfm-accent); filter: brightness(1.07); }
+#tfm-popover .tfm-btn-ghost {
+	background: transparent; border-color: transparent; color: var(--tfm-muted);
+	padding: 3px 7px; font-size: 11.5px; font-weight: 500;
+}
+#tfm-popover .tfm-btn-ghost:hover:not(:disabled) { background: var(--tfm-surface); color: var(--tfm-fg); }
+#tfm-popover .tfm-btn-danger {
+	background: var(--tfm-danger-bg); border-color: rgba(220, 38, 38, 0.28);
+	color: var(--tfm-danger); padding: 4px 10px; font-size: 11.5px; font-weight: 600;
+}
+#tfm-popover .tfm-btn-danger:hover:not(:disabled) { background: rgba(220, 38, 38, 0.17); }
+#tfm-popover .tfm-pill {
+	display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px;
+	border-radius: 999px; border: 1px solid transparent; font-size: 11.5px;
+	font-weight: 600; cursor: pointer; font-family: inherit; transition: all 120ms ease;
+}
+#tfm-popover .tfm-pill[data-on="true"] { background: var(--tfm-accent-bg); color: var(--tfm-accent-fg); }
+#tfm-popover .tfm-pill[data-on="false"] {
+	background: var(--tfm-surface); color: var(--tfm-muted); border-color: var(--tfm-border);
+}
+#tfm-popover .tfm-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
+#tfm-popover .tfm-field-grid { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; align-items: center; }
+#tfm-popover .tfm-field-label { font-size: 11.5px; font-weight: 500; color: var(--tfm-muted); }
+#tfm-popover .tfm-select-btn {
+	width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+	padding: 5px 9px; border-radius: 7px; border: 1px solid var(--tfm-border-strong);
+	background: var(--tfm-surface); color: var(--tfm-fg); font-size: 12px; font-family: inherit;
+	text-align: left; cursor: pointer; min-width: 0;
+}
+#tfm-popover .tfm-select-btn:hover:not(:disabled) { background: var(--tfm-surface-hover); }
+#tfm-popover .tfm-select-btn:disabled { opacity: 0.55; cursor: default; }
+#tfm-popover .tfm-select-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#tfm-popover .tfm-menu {
+	display: none; position: absolute; top: calc(100% + 4px); left: 0; right: 0;
+	max-height: 240px; overflow-y: auto; z-index: 100002;
+	background: var(--tfm-bg); color: var(--tfm-fg);
+	border: 1px solid var(--tfm-border-strong); border-radius: 8px;
+	box-shadow: var(--tfm-shadow); padding: 4px;
+}
+#tfm-popover .tfm-menu-hdr {
+	font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em;
+	color: var(--tfm-muted); padding: 5px 8px 2px;
+}
+#tfm-popover .tfm-menu-item {
+	display: block; width: 100%; text-align: left; border: none; border-radius: 5px;
+	padding: 5px 8px; font-size: 12px; font-family: inherit; cursor: pointer;
+	background: transparent; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+#tfm-popover .tfm-menu-item:hover { background: var(--tfm-surface-hover); }
+#tfm-popover .tfm-menu-item[data-active="true"] {
+	background: var(--tfm-accent-bg); color: var(--tfm-accent-fg); font-weight: 600;
+}
+#tfm-popover .tfm-input {
+	flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px; font-family: inherit;
+	border-radius: 6px; border: 1px solid var(--tfm-border-strong);
+	background: var(--tfm-bg); color: var(--tfm-fg);
+}
+#tfm-popover .tfm-bar-track {
+	width: 100%; height: 4px; border-radius: 999px; background: var(--tfm-surface-hover); overflow: hidden;
+}
+#tfm-popover .tfm-bar-fill {
+	height: 100%; width: 0%; border-radius: 999px; background: var(--tfm-accent);
+	transition: width 220ms ease;
+}
+#tfm-popover .tfm-action-grid { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 6px; }
+#tfm-popover .tfm-progress-card {
+	border-radius: 8px; padding: 9px 10px; background: var(--tfm-surface);
+	border: 1px solid var(--tfm-border); display: flex; flex-direction: column; gap: 7px;
+}
+#tfm-popover .tfm-error {
+	display: none; margin-top: 8px; padding: 7px 9px; border-radius: 7px;
+	background: var(--tfm-danger-bg); border: 1px solid rgba(220, 38, 38, 0.25);
+	color: var(--tfm-danger); font-size: 11.5px; white-space: normal; word-break: break-word;
+}
+#tfm-popover .tfm-status-note {
+	display: none; margin-top: 7px; font-size: 11px; color: var(--tfm-muted);
+	font-variant-numeric: tabular-nums;
+}
+#tfm-popover .tfm-tok-btn {
+	width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+	background: transparent; border: none; padding: 0; cursor: pointer;
+	font-family: inherit; font-size: 11.5px; color: var(--tfm-muted); text-align: left;
+}
+#tfm-popover .tfm-tok-btn:hover { color: var(--tfm-fg); }
+#tfm-popover .tfm-tok-details {
+	display: none; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--tfm-border);
+	font-size: 11px; color: var(--tfm-muted); font-variant-numeric: tabular-nums;
+	flex-direction: column; gap: 3px;
+}
+#tfm-popover .tfm-preview-list {
+	display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow-y: auto;
+}
+#tfm-popover .tfm-card {
+	padding: 7px 9px; border-radius: 7px; background: var(--tfm-surface);
+	border: 1px solid transparent; transition: border-color 120ms ease, background 120ms ease;
+}
+#tfm-popover .tfm-card:hover { border-color: var(--tfm-border-strong); background: var(--tfm-surface-hover); }
+#tfm-popover .tfm-badge {
+	display: inline-block; font-size: 9px; font-weight: 700; letter-spacing: 0.04em;
+	padding: 1px 5px; border-radius: 4px; color: #ffffff; margin-right: 6px; vertical-align: 1px;
+}
+`;
+
 async function togglePopover(reader, doc, anchorBtn) {
 	if (openPopover && openPopover.btn === anchorBtn) {
 		closePopover();
@@ -1449,187 +1613,96 @@ async function togglePopover(reader, doc, anchorBtn) {
 	}
 	closePopover();
 
+	let styleEl = doc.getElementById(POPOVER_STYLE_ID);
+	if (!styleEl) {
+		styleEl = h(doc, "style", { id: POPOVER_STYLE_ID });
+		(doc.head || doc.documentElement).append(styleEl);
+	}
+	styleEl.textContent = POPOVER_CSS;
+
 	const win = doc.defaultView;
 	const rect = anchorBtn.getBoundingClientRect();
 	const panel = h(doc, "div", {
 		id: "tfm-popover",
 		style: {
-			position: "fixed",
 			top: `${Math.round(rect.bottom + 6)}px`,
 			right: `${Math.max(8, Math.round(win.innerWidth - rect.right))}px`,
-			width: "360px",
-			maxHeight: "75vh",
-			overflowY: "auto",
-			zIndex: "99999",
-			background: "Field",
-			color: "FieldText",
-			border: "1px solid rgba(128, 128, 128, 0.35)",
-			borderRadius: "8px",
-			boxShadow: "0 10px 30px rgba(0, 0, 0, 0.22)",
-			padding: "12px 14px",
-			fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
-			fontSize: "12.5px",
-			lineHeight: "1.4",
 		},
 	});
 
-	const titleRow = h(doc, "div", {
-		style: { display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "8px" },
-	}, [
-		h(doc, "strong", { textContent: "TTS for Math", style: { fontSize: "13.5px" } }),
-		h(doc, "button", {
-			type: "button",
-			textContent: "Settings…",
-			style: { fontSize: "11.5px", padding: "2px 8px", cursor: "pointer" },
-			onClick: () => {
-				closePopover();
-				try {
-					Zotero.Utilities.Internal.openPreferences(prefPaneID);
-				} catch {
-					Zotero.getMainWindow()?.openPreferences?.(prefPaneID);
-				}
-			},
-		}),
+	// --- Section 1: Header + On/Off Pill + Coverage Bar ---
+	const onPillLabel = h(doc, "span", { textContent: getConfig().enabled ? "On" : "Paused" });
+	const onPillBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-pill",
+		title: "Toggle spoken math & table descriptions for Read Aloud",
+	}, [h(doc, "span", { className: "tfm-dot" }), onPillLabel]);
+	onPillBtn.dataset.on = String(!!getConfig().enabled);
+
+	const settingsBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-btn tfm-btn-ghost",
+		textContent: "Settings…",
+		onClick: () => {
+			closePopover();
+			try {
+				Zotero.Utilities.Internal.openPreferences(prefPaneID);
+			} catch {
+				Zotero.getMainWindow()?.openPreferences?.(prefPaneID);
+			}
+		},
+	});
+
+	const headerTop = h(doc, "div", { className: "tfm-row-between" }, [
+		h(doc, "strong", { textContent: "TTS for Math", style: { fontSize: "13.5px", letterSpacing: "-0.01em" } }),
+		h(doc, "div", { style: { display: "flex", alignItems: "center", gap: "4px" } }, [onPillBtn, settingsBtn]),
 	]);
 
-	const summaryEl = h(doc, "div", {
-		textContent: "Scanning document formulas…",
-		style: { fontSize: "12px", opacity: "0.85", marginBottom: "6px" },
-	});
+	const summaryTextEl = h(doc, "span", { textContent: "Scanning document…" });
+	const summaryPctEl = h(doc, "span", { className: "tfm-tabular", style: { fontWeight: "600" } });
+	const coverageRow = h(doc, "div", {
+		className: "tfm-row-between tfm-muted",
+		style: { fontSize: "11.5px", marginTop: "8px" },
+	}, [summaryTextEl, summaryPctEl]);
+	const coverageFill = h(doc, "div", { className: "tfm-bar-fill" });
+	const coverageTrack = h(doc, "div", { className: "tfm-bar-track", style: { marginTop: "5px" } }, [coverageFill]);
+	const headerSec = h(doc, "div", { className: "tfm-sec" }, [headerTop, coverageRow, coverageTrack]);
 
-	const tokenStatsEl = h(doc, "div", {
-		style: {
-			fontSize: "11px",
-			opacity: "0.82",
-			padding: "5px 8px",
-			marginBottom: "8px",
-			borderRadius: "5px",
-			background: "rgba(128, 128, 128, 0.1)",
-			fontVariantNumeric: "tabular-nums",
-			display: "none",
-		},
-	});
+	// --- Section 2: Model, Style & Auto-enhance ---
+	const modelBtnLabel = h(doc, "span", { className: "tfm-select-label", textContent: getConfig().providerLabel });
+	const modelBtn = h(doc, "button", { type: "button", className: "tfm-select-btn" }, [
+		modelBtnLabel,
+		h(doc, "span", { textContent: "▾", style: { opacity: "0.55", flexShrink: "0" } }),
+	]);
+	const modelMenu = h(doc, "div", { className: "tfm-menu" });
 
-	const progressWrap = h(doc, "div", { style: { display: "none", marginBottom: "10px" } });
-	const progressBar = h(doc, "progress", { value: "0", max: "100", style: { width: "100%", height: "6px" } });
-	const progressLabel = h(doc, "div", { style: { fontSize: "11.5px", opacity: "0.8", marginTop: "3px" } });
-	progressWrap.append(progressBar, progressLabel);
-
-	const errorEl = h(doc, "div", {
-		style: { display: "none", color: "#dc2626", fontSize: "11.5px", marginBottom: "8px", whiteSpace: "normal" },
-	});
-
-	const enhancePageBtn = h(doc, "button", {
-		type: "button",
-		textContent: "Enhance This Page",
-		style: { flex: "1", padding: "6px 8px", fontWeight: "600", cursor: "pointer" },
-	});
-	const enhanceNext5Btn = h(doc, "button", {
-		type: "button",
-		textContent: "Next 5 Pages",
-		style: { padding: "6px 8px", cursor: "pointer" },
-	});
-	const enhanceAllBtn = h(doc, "button", {
-		type: "button",
-		textContent: "Whole PDF",
-		style: { padding: "6px 8px", cursor: "pointer" },
-	});
-	const cancelBtn = h(doc, "button", {
-		type: "button",
-		textContent: "Cancel",
-		style: { display: "none", padding: "6px 10px", color: "#dc2626", cursor: "pointer" },
-	});
-	const btnRow = h(doc, "div", {
-		style: { display: "flex", gap: "6px", marginBottom: "10px" },
-	}, [enhancePageBtn, enhanceNext5Btn, enhanceAllBtn, cancelBtn]);
-
-	// Model selector right inside the PDF viewer popover (independent of LLM for Zotero)
-	const modelBtnLabel = h(doc, "span", {
-		textContent: getConfig().providerLabel,
-		style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
-	});
-	const modelBtn = h(doc, "button", {
-		type: "button",
-		style: {
-			width: "100%",
-			display: "flex",
-			alignItems: "center",
-			justifyContent: "space-between",
-			gap: "6px",
-			padding: "4px 8px",
-			fontSize: "12px",
-			textAlign: "left",
-			cursor: "pointer",
-		},
-	}, [modelBtnLabel, h(doc, "span", { textContent: "▾", style: { opacity: "0.7" } })]);
-
-	const modelMenu = h(doc, "div", {
-		style: {
-			display: "none",
-			position: "absolute",
-			top: "calc(100% + 2px)",
-			left: "0",
-			right: "0",
-			maxHeight: "260px",
-			overflowY: "auto",
-			zIndex: "100002",
-			background: "Field",
-			color: "FieldText",
-			border: "1px solid rgba(128, 128, 128, 0.4)",
-			borderRadius: "6px",
-			boxShadow: "0 6px 16px rgba(0, 0, 0, 0.22)",
-			padding: "3px",
-		},
-	});
-
-	// Inline custom-model input row (toggled when user clicks "Custom model…" in the popover)
 	const customModelInput = h(doc, "input", {
 		type: "text",
-		placeholder: "Enter model ID (blank = CLI default)",
-		style: { flex: "1", minWidth: "0", padding: "3px 6px", fontSize: "11.5px" },
+		className: "tfm-input",
+		placeholder: "Model ID (blank = CLI default)",
 	});
 	const customModelSaveBtn = h(doc, "button", {
 		type: "button",
+		className: "tfm-btn tfm-btn-primary",
 		textContent: "Apply",
-		style: { padding: "3px 8px", fontSize: "11.5px", cursor: "pointer" },
+		style: { padding: "4px 10px", fontSize: "11.5px" },
 	});
 	const customModelRow = h(doc, "div", {
-		style: { display: "none", gap: "5px", marginBottom: "8px", alignItems: "center" },
+		style: { display: "none", gap: "6px", marginTop: "6px", alignItems: "center" },
 	}, [customModelInput, customModelSaveBtn]);
 
 	let onModelChanged = null;
-	const makeMenuHeader = (text) => h(doc, "div", {
-		textContent: text,
-		style: {
-			fontSize: "10px",
-			fontWeight: "700",
-			textTransform: "uppercase",
-			opacity: "0.6",
-			padding: "5px 8px 2px",
-			letterSpacing: "0.03em",
-		},
-	});
-	const makeMenuItem = (label, isCur, onClick) => h(doc, "button", {
-		type: "button",
-		textContent: (isCur ? "✓ " : "   ") + label,
-		style: {
-			display: "block",
-			width: "100%",
-			textAlign: "left",
-			border: "none",
-			borderRadius: "4px",
-			padding: "5px 8px",
-			fontSize: "11.5px",
-			cursor: "pointer",
-			background: isCur ? "rgba(59, 130, 246, 0.16)" : "transparent",
-			color: "inherit",
-			fontWeight: isCur ? "600" : "400",
-			overflow: "hidden",
-			textOverflow: "ellipsis",
-			whiteSpace: "nowrap",
-		},
-		onClick,
-	});
+	const makeMenuHeader = (text) => h(doc, "div", { className: "tfm-menu-hdr", textContent: text });
+	const makeMenuItem = (label, isCur, onClick) => {
+		const btn = h(doc, "button", {
+			type: "button",
+			className: "tfm-menu-item",
+			textContent: (isCur ? "✓ " : "   ") + label,
+			onClick,
+		});
+		if (isCur) btn.dataset.active = "true";
+		return btn;
+	};
 
 	const renderModelMenu = () => {
 		const cfg = getConfig();
@@ -1641,7 +1714,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		const curBackendName = presetObj ? presetObj.label.replace(/\s*\([^)]*\)/g, "") : cfg.protocol;
 
 		modelMenu.replaceChildren();
-		modelMenu.append(makeMenuHeader(`Models (${curBackendName})`));
+		modelMenu.append(makeMenuHeader(curBackendName));
 		for (const choice of forCurrentBackend) {
 			const isCur = choice.id === cfg.model;
 			modelMenu.append(makeMenuItem(choice.label, isCur, (ev) => {
@@ -1655,9 +1728,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}));
 		}
 
-		// Quick-switch to other backends discovered in LLM for Zotero (copies independently!)
 		if (otherBackends.length) {
-			modelMenu.append(makeMenuHeader("Switch backend (discovered)"));
+			modelMenu.append(makeMenuHeader("Switch backend"));
 			for (const entry of otherBackends) {
 				modelMenu.append(makeMenuItem(entry.label, false, (ev) => {
 					ev.stopPropagation();
@@ -1670,7 +1742,6 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}
 		}
 
-		// Utility actions: Fetch live models (HTTP, codex_cli, or agy_cli) + Custom model ID
 		modelMenu.append(makeMenuHeader("More"));
 		if (!mods.isCliProtocol(cfg.protocol) || cfg.protocol === "agy_cli" || cfg.protocol === "codex_cli") {
 			modelMenu.append(makeMenuItem("Refresh available models…", false, async (ev) => {
@@ -1703,186 +1774,162 @@ async function togglePopover(reader, doc, anchorBtn) {
 		renderModelMenu();
 		if (onModelChanged) onModelChanged();
 	};
-	customModelSaveBtn.addEventListener("click", (ev) => {
-		ev.stopPropagation();
-		saveCustomModel();
-	});
+	customModelSaveBtn.addEventListener("click", (ev) => { ev.stopPropagation(); saveCustomModel(); });
 	customModelInput.addEventListener("keydown", (ev) => {
-		if (ev.key === "Enter") {
-			ev.preventDefault();
-			saveCustomModel();
-		} else if (ev.key === "Escape") {
-			customModelRow.style.display = "none";
-		}
+		if (ev.key === "Enter") { ev.preventDefault(); saveCustomModel(); }
+		else if (ev.key === "Escape") customModelRow.style.display = "none";
 	});
-
 	modelBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		styleMenu.style.display = "none";
-		if (modelMenu.style.display === "none") {
+		if (modelMenu.style.display !== "block") {
 			renderModelMenu();
 			modelMenu.style.display = "block";
 		} else {
 			modelMenu.style.display = "none";
 		}
 	});
-
-	const modelWrap = h(doc, "div", { style: { position: "relative", flex: "1", minWidth: "0" } }, [modelBtn, modelMenu]);
-	const modelRow = h(doc, "div", {
-		style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" },
-	}, [
-		h(doc, "span", { textContent: "Model:", style: { fontWeight: "500", minWidth: "40px" } }),
+	const modelWrap = h(doc, "div", { style: { position: "relative", minWidth: "0" } }, [modelBtn, modelMenu]);
+	const modelRow = h(doc, "div", { className: "tfm-field-grid" }, [
+		h(doc, "span", { className: "tfm-field-label", textContent: "Model" }),
 		modelWrap,
 	]);
 
-	// Style selector (custom HTML menu — avoids Gecko's non-interactive <select> popup in chrome documents)
 	let selectedStyleId = getConfig().stylePreset;
 	const styleBtnLabel = h(doc, "span", {
+		className: "tfm-select-label",
 		textContent: (mods.STYLE_PRESETS[selectedStyleId] || mods.STYLE_PRESETS.natural).label,
-		style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
 	});
-	const styleBtn = h(doc, "button", {
-		type: "button",
-		style: {
-			width: "100%",
-			display: "flex",
-			alignItems: "center",
-			justifyContent: "space-between",
-			gap: "6px",
-			padding: "4px 8px",
-			fontSize: "12px",
-			textAlign: "left",
-			cursor: "pointer",
-		},
-	}, [styleBtnLabel, h(doc, "span", { textContent: "▾", style: { opacity: "0.7" } })]);
-
-	const styleMenu = h(doc, "div", {
-		style: {
-			display: "none",
-			position: "absolute",
-			top: "calc(100% + 2px)",
-			left: "0",
-			right: "0",
-			zIndex: "100001",
-			background: "Field",
-			color: "FieldText",
-			border: "1px solid rgba(128, 128, 128, 0.4)",
-			borderRadius: "6px",
-			boxShadow: "0 6px 16px rgba(0, 0, 0, 0.2)",
-			padding: "3px",
-		},
-	});
+	const styleBtn = h(doc, "button", { type: "button", className: "tfm-select-btn" }, [
+		styleBtnLabel,
+		h(doc, "span", { textContent: "▾", style: { opacity: "0.55", flexShrink: "0" } }),
+	]);
+	const styleMenu = h(doc, "div", { className: "tfm-menu" });
 
 	let onStyleSelected = null;
 	const renderStyleMenuItems = () => {
 		styleMenu.replaceChildren();
 		for (const id of mods.STYLE_ORDER) {
 			const isCur = id === selectedStyleId;
-			const itemBtn = h(doc, "button", {
-				type: "button",
-				textContent: (isCur ? "✓ " : "   ") + mods.STYLE_PRESETS[id].label,
-				style: {
-					display: "block",
-					width: "100%",
-					textAlign: "left",
-					border: "none",
-					borderRadius: "4px",
-					padding: "5px 8px",
-					fontSize: "12px",
-					cursor: "pointer",
-					background: isCur ? "rgba(59, 130, 246, 0.16)" : "transparent",
-					color: "inherit",
-					fontWeight: isCur ? "600" : "400",
-				},
-				onClick: (ev) => {
-					ev.stopPropagation();
-					selectedStyleId = id;
-					styleBtnLabel.textContent = mods.STYLE_PRESETS[id].label;
-					styleMenu.style.display = "none";
-					renderStyleMenuItems();
-					if (onStyleSelected) onStyleSelected(id);
-				},
-			});
-			styleMenu.append(itemBtn);
+			styleMenu.append(makeMenuItem(mods.STYLE_PRESETS[id].label, isCur, (ev) => {
+				ev.stopPropagation();
+				selectedStyleId = id;
+				styleBtnLabel.textContent = mods.STYLE_PRESETS[id].label;
+				styleMenu.style.display = "none";
+				renderStyleMenuItems();
+				if (onStyleSelected) onStyleSelected(id);
+			}));
 		}
 	};
 	renderStyleMenuItems();
-
 	styleBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
-		styleMenu.style.display = styleMenu.style.display === "none" ? "block" : "none";
+		styleMenu.style.display = styleMenu.style.display === "block" ? "none" : "block";
 	});
 	panel.addEventListener("click", () => {
-		if (styleMenu.style.display !== "none") styleMenu.style.display = "none";
-		if (modelMenu.style.display !== "none") modelMenu.style.display = "none";
+		styleMenu.style.display = "none";
+		modelMenu.style.display = "none";
 	});
-
-	const styleWrap = h(doc, "div", { style: { position: "relative", flex: "1", minWidth: "0" } }, [styleBtn, styleMenu]);
-	const styleRow = h(doc, "div", {
-		style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" },
-	}, [
-		h(doc, "span", { textContent: "Style:", style: { fontWeight: "500", minWidth: "40px" } }),
+	const styleWrap = h(doc, "div", { style: { position: "relative", minWidth: "0" } }, [styleBtn, styleMenu]);
+	const styleRow = h(doc, "div", { className: "tfm-field-grid", style: { marginTop: "7px" } }, [
+		h(doc, "span", { className: "tfm-field-label", textContent: "Style" }),
 		styleWrap,
 	]);
 
-	// Quick toggles (placed above manual batch buttons so users immediately see
-	// they can just press Read Aloud without pre-enhancing the entire PDF)
-	const enabledCb = h(doc, "input", { type: "checkbox" });
-	enabledCb.checked = getConfig().enabled;
-	const jitCb = h(doc, "input", { type: "checkbox" });
+	const jitCb = h(doc, "input", { type: "checkbox", style: { margin: "0", accentColor: "#2563eb" } });
 	jitCb.checked = getConfig().autoJit;
+	const jitRow = h(doc, "label", {
+		title: `Automatically enhances the current page and prefetches ${getConfig().prefetchPages} pages ahead when Read Aloud starts.`,
+		style: { display: "flex", alignItems: "center", gap: "7px", marginTop: "9px", fontSize: "12px", cursor: "pointer" },
+	}, [jitCb, "Auto-enhance while listening"]);
 
-	const modeHintEl = h(doc, "div", {
-		style: { fontSize: "11px", opacity: "0.75", marginTop: "2px", marginBottom: "8px" },
+	const configSec = h(doc, "div", { className: "tfm-sec" }, [modelRow, customModelRow, styleRow, jitRow]);
+
+	// --- Section 3: Pre-cache Actions OR Active Progress Card ---
+	const precacheWrap = h(doc, "div");
+	const precacheLabel = h(doc, "div", {
+		textContent: "PRE-CACHE NOW",
+		className: "tfm-muted",
+		style: { fontSize: "10px", fontWeight: "700", letterSpacing: "0.05em", marginBottom: "6px" },
 	});
-	const updateModeHint = () => {
-		const cfg = getConfig();
-		if (!cfg.enabled) {
-			modeHintEl.textContent = "Paused: Read Aloud will read raw PDF math text.";
-		} else if (cfg.autoJit) {
-			modeHintEl.textContent = `Ready: just start Read Aloud — pages enhance automatically as you listen (current page + ${cfg.prefetchPages} ahead), or pre-cache below.`;
-		} else {
-			modeHintEl.textContent = "Manual mode: only pre-cached pages below will use enhanced descriptions.";
-		}
-	};
-	updateModeHint();
+	const enhancePageBtn = h(doc, "button", { type: "button", className: "tfm-btn tfm-btn-primary", textContent: "Page 1" });
+	const enhanceNext5Btn = h(doc, "button", { type: "button", className: "tfm-btn", textContent: "Pages 1–5" });
+	const enhanceAllBtn = h(doc, "button", { type: "button", className: "tfm-btn", textContent: "Whole PDF" });
+	const btnGrid = h(doc, "div", { className: "tfm-action-grid" }, [enhancePageBtn, enhanceNext5Btn, enhanceAllBtn]);
+	precacheWrap.append(precacheLabel, btnGrid);
 
-	const togglesWrap = h(doc, "div", {
-		style: { display: "flex", flexDirection: "column", gap: "4px", marginBottom: "4px" },
-	}, [
-		h(doc, "label", { style: { display: "flex", alignItems: "center", gap: "6px", cursor: "pointer", fontWeight: "500" } }, [
-			enabledCb, "Enable formula descriptions for Read Aloud",
-		]),
-		h(doc, "label", { style: { display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" } }, [
-			jitCb, "Auto-enhance pages as you listen (no full-PDF run needed)",
-		]),
+	const progressWrap = h(doc, "div", { className: "tfm-progress-card", style: { display: "none" } });
+	const progressTitleEl = h(doc, "div", { style: { fontSize: "12px", fontWeight: "600" }, textContent: "Preparing…" });
+	const progressSubEl = h(doc, "div", { className: "tfm-muted tfm-tabular", style: { fontSize: "11px" } });
+	const cancelBtn = h(doc, "button", { type: "button", className: "tfm-btn tfm-btn-danger", textContent: "Cancel" });
+	const progressTop = h(doc, "div", { className: "tfm-row-between" }, [
+		h(doc, "div", { style: { minWidth: "0" } }, [progressTitleEl, progressSubEl]),
+		cancelBtn,
 	]);
-
-	// Preview list for current page formulas (with click-to-edit)
-	const previewHeader = h(doc, "div", {
-		style: { display: "flex", alignItems: "center", justifyContent: "space-between", borderTop: "1px solid rgba(128,128,128,0.22)", paddingTop: "8px", marginTop: "4px", marginBottom: "6px" },
-	}, [
-		h(doc, "strong", { textContent: "Current page formulas", style: { fontSize: "12px" } }),
-		h(doc, "button", {
-			type: "button",
-			textContent: "Clear PDF cache",
-			style: { fontSize: "11px", padding: "2px 6px", cursor: "pointer" },
-			onClick: async () => {
-				const docKey = await getDocKey(reader);
-				await cacheStore.clearDoc(docKey);
-				const intr = waive(reader?._internalReader);
-				if (intr) restoreOverlay(intr);
-				await updateToolbarBadge(reader);
-				await refreshView();
-			},
-		}),
-	]);
-	const previewList = h(doc, "div", {
-		style: { display: "flex", flexDirection: "column", gap: "6px", maxHeight: "230px", overflowY: "auto" },
+	const progressFill = h(doc, "div", { className: "tfm-bar-fill" });
+	const progressTrack = h(doc, "div", { className: "tfm-bar-track" }, [progressFill]);
+	const progressTokEl = h(doc, "div", {
+		className: "tfm-muted tfm-tabular",
+		style: { fontSize: "10.5px", display: "none" },
 	});
+	progressWrap.append(progressTop, progressTrack, progressTokEl);
 
-	panel.append(titleRow, summaryEl, tokenStatsEl, togglesWrap, modeHintEl, progressWrap, errorEl, btnRow, modelRow, customModelRow, styleRow, previewHeader, previewList);
+	const statusNoteEl = h(doc, "div", { className: "tfm-status-note" });
+	const errorEl = h(doc, "div", { className: "tfm-error" });
+	const actionSec = h(doc, "div", { className: "tfm-sec" }, [precacheWrap, progressWrap, statusNoteEl, errorEl]);
+
+	// --- Section 4: Collapsible Tokens Summary ---
+	let tokensExpanded = false;
+	const tokArrowEl = h(doc, "span", {
+		textContent: "▸",
+		style: { display: "inline-block", transition: "transform 140ms ease" },
+	});
+	const tokSummaryValEl = h(doc, "span", {
+		className: "tfm-tabular",
+		style: { fontWeight: "500", color: "var(--tfm-fg)" },
+	});
+	const tokToggleBtn = h(doc, "button", { type: "button", className: "tfm-tok-btn" }, [
+		h(doc, "span", { style: { display: "inline-flex", alignItems: "center", gap: "5px" } }, [tokArrowEl, "Tokens (this PDF)"]),
+		tokSummaryValEl,
+	]);
+	const tokDetailsEl = h(doc, "div", { className: "tfm-tok-details" });
+	tokToggleBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		tokensExpanded = !tokensExpanded;
+		tokDetailsEl.style.display = tokensExpanded ? "flex" : "none";
+		tokArrowEl.style.transform = tokensExpanded ? "rotate(90deg)" : "";
+	});
+	const tokenSec = h(doc, "div", {
+		className: "tfm-sec",
+		style: { display: "none", paddingTop: "8px", paddingBottom: "8px" },
+	}, [tokToggleBtn, tokDetailsEl]);
+
+	// --- Section 5: Current Page Preview ---
+	const previewTitleEl = h(doc, "span", { textContent: "Page preview", style: { fontSize: "11.5px", fontWeight: "600" } });
+	const clearCacheBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-btn tfm-btn-ghost",
+		textContent: "Clear cache",
+		style: { padding: "1px 6px" },
+		onClick: async () => {
+			const docKey = await getDocKey(reader);
+			await cacheStore.clearDoc(docKey);
+			const intr = waive(reader?._internalReader);
+			if (intr) restoreOverlay(intr);
+			statusNoteEl.style.display = "none";
+			await updateToolbarBadge(reader);
+			await refreshView();
+		},
+	});
+	const previewHeader = h(doc, "div", { className: "tfm-row-between", style: { marginBottom: "7px" } }, [
+		previewTitleEl,
+		clearCacheBtn,
+	]);
+	const previewList = h(doc, "div", { className: "tfm-preview-list" });
+	const previewSec = h(doc, "div", { className: "tfm-sec" }, [previewHeader, previewList]);
+
+	panel.append(headerSec, configSec, actionSec, tokenSec, previewSec);
 	(doc.body || doc.documentElement).append(panel);
 
 	const onOutsideClick = (ev) => {
@@ -1906,13 +1953,54 @@ async function togglePopover(reader, doc, anchorBtn) {
 		},
 	};
 
+	const renderTokenSection = (docUsage, cachedCount) => {
+		if (!docUsage || !docUsage.calls) {
+			tokenSec.style.display = "none";
+			return;
+		}
+		const fmt = mods.formatTokenCount;
+		const perItem = cachedCount > 0 ? ` · ${fmt(Math.round(docUsage.totalTokens / cachedCount))}/item` : "";
+		const estTag = docUsage.estimatedCalls > 0 ? " (est.)" : "";
+		tokSummaryValEl.textContent = `${fmt(docUsage.totalTokens)}${perItem}${estTag}`;
+
+		const detailRow = (label, value) => h(doc, "div", { className: "tfm-row-between" }, [
+			h(doc, "span", { textContent: label }),
+			h(doc, "span", { textContent: value }),
+		]);
+		const inDetail = docUsage.cachedInputTokens > 0
+			? `${fmt(docUsage.inputTokens)} (${fmt(docUsage.uncachedInputTokens)} new + ${fmt(docUsage.cachedInputTokens)} cached)`
+			: fmt(docUsage.inputTokens);
+		const outDetail = docUsage.reasoningTokens > 0
+			? `${fmt(docUsage.outputTokens)} (${fmt(docUsage.reasoningTokens)} reasoning)`
+			: fmt(docUsage.outputTokens);
+		const effParts = [];
+		if (cachedCount > 0) {
+			const newPer = Math.round((docUsage.uncachedInputTokens + docUsage.outputTokens) / cachedCount);
+			const totPer = Math.round(docUsage.totalTokens / cachedCount);
+			effParts.push(docUsage.cachedInputTokens > 0
+				? `${fmt(newPer)} new / ${fmt(totPer)} total per item`
+				: `${fmt(totPer)} tok/item`);
+		}
+		effParts.push(`${docUsage.calls} call${docUsage.calls === 1 ? "" : "s"}`);
+		if (docUsage.hasCostUsd && docUsage.costUsd > 0) effParts.push(`$${docUsage.costUsd.toFixed(4)}`);
+
+		tokDetailsEl.replaceChildren(
+			detailRow("Input", inDetail),
+			detailRow("Output", outDetail),
+			detailRow("Summary", effParts.join(" · "))
+		);
+		tokenSec.style.display = "block";
+	};
+
 	async function refreshView() {
 		try {
 			const cfg = getConfig();
 			const internal = waive(reader?._internalReader);
 			const sdt = internal ? waive(await internal._loadSDT()) : null;
 			if (!sdt?.structure) {
-				summaryEl.textContent = "SDT not ready yet for this PDF.";
+				summaryTextEl.textContent = "SDT not ready yet for this PDF.";
+				summaryPctEl.textContent = "";
+				coverageFill.style.width = "0%";
 				return;
 			}
 			const hadOv = activeOverlays.has(internal);
@@ -1934,33 +2022,35 @@ async function togglePopover(reader, doc, anchorBtn) {
 			const end5 = Math.min(numPages, curPage + 5);
 
 			const tableTotal = allFormulas.filter((f) => f.kind === "table").length;
-			const formulaTotal = allFormulas.length - tableTotal;
-			const itemDesc = tableTotal > 0
-				? `${formulaTotal} formula${formulaTotal === 1 ? "" : "s"}, ${tableTotal} table${tableTotal === 1 ? "" : "s"}`
-				: `${allFormulas.length} formula${allFormulas.length === 1 ? "" : "s"}`;
-			enhancePageBtn.textContent = `Enhance Page ${curPage + 1} (${pageFormulas.length})`;
-			enhanceNext5Btn.textContent = `Pages ${curPage + 1}–${end5}`;
-			enhanceAllBtn.title = `Batch-process all ${itemDesc} across ${mathPages.size} pages`;
-			const displayModel = cfg.providerLabel || cfg.model || cfg.protocol;
-			const modelNote = isProviderConfigured(cfg)
-				? `AI: ${displayModel}`
-				: "AI model not configured — pick a model below or open Settings…";
-			summaryEl.textContent = `${itemDesc} across ${mathPages.size} page${mathPages.size === 1 ? "" : "s"} · ${cachedCount} cached (${style.label})\n${modelNote}`;
-			summaryEl.style.whiteSpace = "pre-line";
-			renderModelMenu();
+			const pct = allFormulas.length ? Math.round((cachedCount / allFormulas.length) * 100) : 100;
+			const parts = [`${cachedCount} / ${allFormulas.length} enhanced`];
+			if (tableTotal > 0) parts.push(`${tableTotal} table${tableTotal === 1 ? "" : "s"}`);
+			parts.push(`${mathPages.size} pp`);
+			summaryTextEl.textContent = parts.join(" · ");
+			summaryPctEl.textContent = allFormulas.length ? `${pct}%` : "";
+			coverageFill.style.width = `${pct}%`;
 
-			if (docUsage.calls > 0) {
-				tokenStatsEl.textContent = `Tokens (this PDF): ${mods.formatUsageSummary(docUsage, cachedCount)}`;
-				tokenStatsEl.style.display = "block";
-			} else {
-				tokenStatsEl.style.display = "none";
+			enhancePageBtn.textContent = `Page ${curPage + 1} (${pageFormulas.length})`;
+			enhanceNext5Btn.textContent = `Pages ${curPage + 1}–${end5}`;
+			enhanceAllBtn.title = `Batch-process all ${allFormulas.length} items across ${mathPages.size} pages`;
+			previewTitleEl.textContent = `Page ${curPage + 1} preview`;
+
+			onPillBtn.dataset.on = String(!!cfg.enabled);
+			onPillLabel.textContent = cfg.enabled ? "On" : "Paused";
+			renderModelMenu();
+			renderTokenSection(docUsage, cachedCount);
+
+			if (!isProviderConfigured(cfg)) {
+				errorEl.textContent = "AI provider not configured — pick a model above or open Settings…";
+				errorEl.style.display = "block";
 			}
 
 			previewList.replaceChildren();
 			if (!pageFormulas.length) {
 				previewList.append(h(doc, "div", {
 					textContent: `No formulas or tables detected on page ${curPage + 1}.`,
-					style: { opacity: "0.7", fontSize: "11.5px" },
+					className: "tfm-muted",
+					style: { fontSize: "11.5px" },
 				}));
 				return;
 			}
@@ -1968,44 +2058,41 @@ async function togglePopover(reader, doc, anchorBtn) {
 			for (const f of pageFormulas) {
 				const spoken = cachedMap[f.key];
 				const badge = h(doc, "span", {
+					className: "tfm-badge",
 					textContent: f.kind === "table" ? "TABLE" : f.kind === "display" ? "DISPLAY" : "INLINE",
 					style: {
-						fontSize: "9.5px",
-						fontWeight: "700",
-						padding: "1px 5px",
-						borderRadius: "3px",
-						color: "#fff",
 						background: f.kind === "table" ? "#7c3aed" : f.kind === "display" ? "#1d4ed8" : "#0f766e",
-						marginRight: "6px",
 					},
 				});
 				const rawEl = h(doc, "div", {
-					style: { fontSize: "11px", opacity: "0.75", fontFamily: "monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+					className: "tfm-muted",
+					style: { fontSize: "11px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
 				}, [badge, f.rawText]);
 
 				const spokenEl = h(doc, "div", {
 					textContent: spoken !== undefined ? (spoken || "(skipped / silent)") : "Not enhanced yet",
 					title: "Click to edit spoken description",
 					style: {
-						fontSize: "11.5px",
-						marginTop: "2px",
+						fontSize: "12px",
+						marginTop: "3px",
 						fontStyle: spoken === undefined ? "italic" : "normal",
-						opacity: spoken === undefined ? "0.6" : "1",
+						color: spoken === undefined ? "var(--tfm-muted)" : "var(--tfm-fg)",
 						cursor: "pointer",
 					},
 				});
 
-				// Click-to-edit spoken description inline
 				spokenEl.addEventListener("click", () => {
 					const input = h(doc, "textarea", {
 						rows: "2",
-						style: { width: "100%", boxSizing: "border-box", fontSize: "11.5px", marginTop: "3px" },
+						className: "tfm-input",
+						style: { width: "100%", marginTop: "4px", resize: "vertical" },
 					});
 					input.value = spoken ?? "";
 					const saveBtn = h(doc, "button", {
 						type: "button",
+						className: "tfm-btn tfm-btn-primary",
 						textContent: "Save",
-						style: { fontSize: "11px", padding: "2px 8px", marginTop: "3px", cursor: "pointer" },
+						style: { fontSize: "11px", padding: "3px 9px", marginTop: "4px" },
 						onClick: async () => {
 							await cacheStore.putFormulas(docKey, style.styleHash, [{
 								key: f.key,
@@ -2023,60 +2110,66 @@ async function togglePopover(reader, doc, anchorBtn) {
 					input.focus();
 				});
 
-				const card = h(doc, "div", {
-					style: {
-						padding: "6px 8px",
-						borderRadius: "5px",
-						border: "1px solid rgba(128,128,128,0.22)",
-					},
-				}, [rawEl, spokenEl]);
-				previewList.append(card);
+				previewList.append(h(doc, "div", { className: "tfm-card" }, [rawEl, spokenEl]));
 			}
 		} catch (e) {
-			summaryEl.textContent = `Error inspecting formulas: ${e?.message || e}`;
+			summaryTextEl.textContent = `Error inspecting formulas: ${e?.message || e}`;
 		}
 	}
 
 	function renderProgress(p) {
 		if (!p || isDead(progressWrap)) return;
-		progressWrap.style.display = "block";
+		const fmt = mods.formatTokenCount;
 		if (p.phase === "preparing") {
-			progressBar.value = 0;
-			progressLabel.textContent = "Preparing formula crops…";
+			progressFill.style.width = "4%";
+			progressTitleEl.textContent = "Preparing crops…";
+			progressSubEl.textContent = "";
+			progressTokEl.style.display = "none";
 		} else if (p.phase === "cropping") {
-			const pct = p.pagesTotal ? Math.round((p.pagesDone / p.pagesTotal) * 35) : 10;
-			progressBar.value = pct;
-			progressLabel.textContent = `Cropping formulas (page ${p.pagesDone + 1}/${p.pagesTotal})…`;
+			const pct = p.pagesTotal ? Math.max(6, Math.round((p.pagesDone / p.pagesTotal) * 35)) : 12;
+			progressFill.style.width = `${pct}%`;
+			progressTitleEl.textContent = `Cropping page ${p.pagesDone + 1} of ${p.pagesTotal}`;
+			progressSubEl.textContent = p.localResolved ? `${p.localResolved} resolved locally (0 tok)` : "";
+			progressTokEl.style.display = "none";
 		} else if (p.phase === "ai") {
 			const pct = p.batchesTotal ? 35 + Math.round((p.batchesDone / p.batchesTotal) * 65) : 50;
-			progressBar.value = pct;
-			const dedupNote = p.deduplicated ? ` · ${p.deduplicated} deduped` : "";
-			const tokNote = p.usage?.calls ? `\nRun tokens: ${mods.formatUsageSummary(p.usage, p.completedFormulas)}` : "";
-			progressLabel.style.whiteSpace = "pre-line";
-			progressLabel.textContent = `Describing batch ${p.batchesDone}/${p.batchesTotal} (${p.completedFormulas}/${p.totalFormulas} formulas${dedupNote})…${tokNote}`;
+			progressFill.style.width = `${Math.min(100, pct)}%`;
+			progressTitleEl.textContent = `Batch ${p.batchesDone} of ${p.batchesTotal}`;
+			const extras = [`${p.completedFormulas} / ${p.totalFormulas} items`];
+			if (p.localResolved) extras.push(`${p.localResolved} local`);
+			if (p.deduplicated) extras.push(`${p.deduplicated} deduped`);
+			progressSubEl.textContent = extras.join(" · ");
+			if (p.usage?.calls) {
+				const inPart = p.usage.cachedInputTokens > 0
+					? `${fmt(p.usage.uncachedInputTokens)} new + ${fmt(p.usage.cachedInputTokens)} cached in`
+					: `${fmt(p.usage.inputTokens)} in`;
+				progressTokEl.textContent = `Run: ${inPart} · ${fmt(p.usage.outputTokens)} out · ${p.usage.calls} call${p.usage.calls === 1 ? "" : "s"}`;
+				progressTokEl.style.display = "block";
+			}
 		} else if (p.phase === "cancelling") {
-			progressLabel.textContent = "Cancelling…";
+			progressTitleEl.textContent = "Cancelling…";
+			progressSubEl.textContent = "Keeping completed batches in cache";
 		} else if (p.phase === "done") {
-			progressBar.value = 100;
+			progressFill.style.width = "100%";
 			const extras = [];
-			if (p.localResolved) extras.push(`${p.localResolved} local (0 tok)`);
+			if (p.localResolved) extras.push(`${p.localResolved} local`);
 			if (p.deduplicated) extras.push(`${p.deduplicated} deduped`);
 			const extraStr = extras.length ? ` (${extras.join(", ")})` : "";
-			const tokNote = p.usage?.calls ? `\nRun tokens: ${mods.formatUsageSummary(p.usage, p.completedFormulas)}` : "";
-			progressLabel.style.whiteSpace = "pre-line";
-			progressLabel.textContent = p.totalFormulas
-				? `Done: ${p.completedFormulas} formulas in ${p.batchesTotal} call${p.batchesTotal === 1 ? "" : "s"}${extraStr}.${tokNote}`
-				: "All formulas are already cached! (0 tokens)";
+			statusNoteEl.textContent = p.totalFormulas
+				? `Done: ${p.completedFormulas} items in ${p.batchesTotal} call${p.batchesTotal === 1 ? "" : "s"}${extraStr}.`
+				: "All items on these pages are already cached.";
+			statusNoteEl.style.display = "block";
 		}
 	}
 
 	function setJobControlsRunning(isRunning) {
-		if (isDead(enhanceAllBtn)) return;
-		enhanceAllBtn.disabled = isRunning;
-		enhancePageBtn.disabled = isRunning;
-		enhanceNext5Btn.disabled = isRunning;
-		cancelBtn.style.display = isRunning ? "" : "none";
+		if (isDead(precacheWrap)) return;
+		precacheWrap.style.display = isRunning ? "none" : "block";
+		progressWrap.style.display = isRunning ? "flex" : "none";
+		modelBtn.disabled = isRunning;
+		styleBtn.disabled = isRunning;
 		cancelBtn.disabled = false;
+		if (isRunning) statusNoteEl.style.display = "none";
 	}
 
 	function attachToRunningJob(job) {
@@ -2089,18 +2182,19 @@ async function togglePopover(reader, doc, anchorBtn) {
 				if (!isDead(errorEl)) {
 					errorEl.textContent = ev.message;
 					errorEl.style.display = "block";
-					progressWrap.style.display = "none";
 				}
 			} else if (ev.type === "cancelled") {
-				if (!isDead(progressLabel)) {
-					const tokNote = ev.usage?.calls ? `\nRun tokens: ${mods.formatUsageSummary(ev.usage, ev.savedCount)}` : "";
-					progressLabel.style.whiteSpace = "pre-line";
-					progressLabel.textContent = ev.savedCount > 0
-						? `Cancelled — kept ${ev.savedCount} enhanced formula${ev.savedCount === 1 ? "" : "s"} in cache.${tokNote}`
-						: `Cancelled.${tokNote}`;
+				if (!isDead(statusNoteEl)) {
+					statusNoteEl.textContent = ev.savedCount > 0
+						? `Cancelled — kept ${ev.savedCount} enhanced item${ev.savedCount === 1 ? "" : "s"} in cache.`
+						: "Cancelled.";
+					statusNoteEl.style.display = "block";
 				}
 			} else if (ev.type === "cached") {
-				if (!isDead(progressLabel)) progressLabel.textContent = `Already cached (${ev.count} formulas).`;
+				if (!isDead(statusNoteEl)) {
+					statusNoteEl.textContent = `Already cached (${ev.count} items).`;
+					statusNoteEl.style.display = "block";
+				}
 			} else if (ev.type === "finished") {
 				setJobControlsRunning(false);
 				if (!isDead(panel)) refreshView();
@@ -2154,7 +2248,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 			if (e?.name === "AbortError") {
 				job.emit({ type: "cancelled", savedCount: Number(e.savedCount) || 0, usage: e.usage || null });
 			} else {
-				const savedNote = e?.savedCount > 0 ? ` (${e.savedCount} already-completed formulas were kept in cache.)` : "";
+				const savedNote = e?.savedCount > 0 ? ` (${e.savedCount} already-completed items were kept in cache.)` : "";
 				job.emit({ type: "error", message: `${String(e?.message || e)}${savedNote}` });
 			}
 			await updateToolbarBadge(reader);
@@ -2178,7 +2272,6 @@ async function togglePopover(reader, doc, anchorBtn) {
 		const job = activeJobs.get(reader);
 		if (!job) {
 			setJobControlsRunning(false);
-			progressWrap.style.display = "none";
 			return;
 		}
 		cancelBtn.disabled = true;
@@ -2198,18 +2291,19 @@ async function togglePopover(reader, doc, anchorBtn) {
 		await updateToolbarBadge(reader);
 		await refreshView();
 	};
-	enabledCb.addEventListener("change", async () => {
-		setPref("enabled", enabledCb.checked);
-		if (!enabledCb.checked) {
+	onPillBtn.addEventListener("click", async () => {
+		const next = !getConfig().enabled;
+		setPref("enabled", next);
+		onPillBtn.dataset.on = String(next);
+		onPillLabel.textContent = next ? "On" : "Paused";
+		if (!next) {
 			const intr = waive(reader?._internalReader);
 			if (intr) restoreOverlay(intr);
 		}
-		updateModeHint();
 		await updateToolbarBadge(reader);
 	});
 	jitCb.addEventListener("change", () => {
 		setPref("autoJit", jitCb.checked);
-		updateModeHint();
 	});
 
 	await refreshView();
