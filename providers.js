@@ -124,12 +124,11 @@ const PROTOCOL_LABELS = {
 
 // Curated fast/cheap -> strong model suggestions per preset (ordered cheapest/fastest first
 // so users don't burn flagship models on simple formula transcription).
+// Note: Codex CLI models change per account/plan, so we load the user's real catalog
+// from `~/.codex/models_cache.json` instead of hardcoding stale model slugs.
 const RECOMMENDED_MODELS = {
 	codex_cli: [
-		{ id: "gpt-5.4-mini", label: "gpt-5.4-mini (fast, recommended)" },
-		{ id: "gpt-5.3-codex", label: "gpt-5.3-codex" },
-		{ id: "gpt-5.4", label: "gpt-5.4" },
-		{ id: "", label: "CLI default" },
+		{ id: "", label: "CLI default (recommended)" },
 	],
 	claude_cli: [
 		{ id: "haiku", label: "haiku (fast, recommended)" },
@@ -183,6 +182,39 @@ function getRecommendedModels(presetId, protocol) {
 	if (RECOMMENDED_MODELS[presetId]?.length) return RECOMMENDED_MODELS[presetId];
 	if (RECOMMENDED_MODELS[protocol]?.length) return RECOMMENDED_MODELS[protocol];
 	return [];
+}
+
+function parseCodexModelsCache(jsonText) {
+	let parsed;
+	try {
+		parsed = typeof jsonText === "string" ? JSON.parse(jsonText) : jsonText;
+	} catch {
+		return [];
+	}
+	const models = Array.isArray(parsed?.models) ? parsed.models : Array.isArray(parsed) ? parsed : [];
+	const out = [];
+	const seen = new Set();
+	for (const m of models) {
+		if (!m || typeof m !== "object") continue;
+		if (m.visibility && m.visibility !== "list") continue;
+		if (Array.isArray(m.input_modalities) && !m.input_modalities.includes("image")) continue;
+		const id = String(m.slug || m.id || m.model || "").trim();
+		if (!id || seen.has(id)) continue;
+		seen.add(id);
+		const name = String(m.display_name || m.name || id).trim();
+		const desc = String(m.description || "").toLowerCase();
+		let tag = "";
+		if (desc.includes("affordable") || desc.includes("simpler")) tag = " — fast & affordable";
+		else if (desc.includes("visual") || desc.includes("efficient")) tag = " — efficient visual";
+		else if (desc.includes("fast")) tag = " — fast";
+		out.push({ id, label: `${name}${tag}` });
+	}
+	// Put fast/affordable/efficient models near the top for formula transcription
+	out.sort((a, b) => {
+		const score = (x) => (x.label.includes("affordable") ? 0 : x.label.includes("efficient") ? 1 : x.label.includes("fast") ? 2 : 3);
+		return score(a) - score(b);
+	});
+	return out;
 }
 
 function parseAgyModelsOutput(stdout) {
@@ -353,6 +385,7 @@ function normalizeAnthropicUsage(u, costUsd = null) {
 
 function parseCodexJsonl(stdout) {
 	let lastText = "";
+	let errorMessage = "";
 	let usage = null;
 	for (const line of String(stdout || "").split(/\r?\n/)) {
 		const trimmed = line.trim();
@@ -361,6 +394,10 @@ function parseCodexJsonl(stdout) {
 			const obj = JSON.parse(trimmed);
 			if (obj.type === "item.completed" && obj.item?.type === "agent_message" && typeof obj.item.text === "string") {
 				lastText = obj.item.text;
+			} else if (obj.type === "turn.failed" && typeof obj.error?.message === "string") {
+				errorMessage = obj.error.message;
+			} else if (obj.type === "error" && typeof obj.message === "string") {
+				errorMessage = obj.message;
 			} else if (obj.type === "turn.completed" && obj.usage && typeof obj.usage === "object") {
 				const u = obj.usage;
 				usage = normalizeInclusiveUsage({
@@ -372,7 +409,7 @@ function parseCodexJsonl(stdout) {
 			}
 		} catch {}
 	}
-	return { text: lastText, usage };
+	return { text: lastText, error: errorMessage, usage };
 }
 
 function parseClaudeStreamJson(stdout) {
@@ -673,8 +710,8 @@ async function callCliVisionModel(params) {
 			} catch {}
 
 			const finalText = outText.trim() || parsed.text.trim();
-			if (res.exitCode !== 0 && !finalText) {
-				throw new Error(res.stderr?.trim() || res.stdout?.trim() || `codex exited with code ${res.exitCode}`);
+			if (parsed.error || (res.exitCode !== 0 && !finalText)) {
+				throw new Error(parsed.error || res.stderr?.trim() || res.stdout?.trim() || `codex exited with code ${res.exitCode}`);
 			}
 			const usage = parsed.usage || estimateFallbackUsage(systemPrompt, userPrompt, parsedImgs.length, finalText);
 			return { text: finalText, usage, raw: res };
@@ -1102,7 +1139,14 @@ async function callVisionModel(params) {
 	throw lastErr || new Error("AI request failed");
 }
 
-async function fetchModelList({ protocol, apiBase, apiKey, cliPath, cliRunner, fetchFn, timeoutMs = 15000 }) {
+async function fetchModelList({ protocol, apiBase, apiKey, cliPath, codexHome, cliRunner, fetchFn, timeoutMs = 15000 }) {
+	if (protocol === "codex_cli") {
+		if (cliRunner && typeof cliRunner.readCodexModelsCache === "function") {
+			const raw = await cliRunner.readCodexModelsCache(codexHome);
+			if (raw) return parseCodexModelsCache(raw);
+		}
+		return [];
+	}
 	if (protocol === "agy_cli") {
 		if (!cliRunner || typeof cliRunner.run !== "function") {
 			throw new Error("CLI runner unavailable.");
@@ -1400,6 +1444,7 @@ if (typeof module !== "undefined" && module.exports) {
 		PROTOCOL_LABELS,
 		RECOMMENDED_MODELS,
 		getRecommendedModels,
+		parseCodexModelsCache,
 		parseAgyModelsOutput,
 		buildModelChoices,
 		getPresetById,

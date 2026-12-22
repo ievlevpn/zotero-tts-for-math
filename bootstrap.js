@@ -172,6 +172,7 @@ async function fetchAvailableModels(cfgOverride = null) {
 		apiBase: cfg.apiBase,
 		apiKey: cfg.apiKey,
 		cliPath: cfg.cliPath,
+		codexHome: cfg.codexHome,
 		cliRunner,
 	});
 	if (list.length) saveFetchedModelsForConfig(cfg, list);
@@ -351,6 +352,17 @@ function createZoteroCliRunner(tmpDir) {
 		},
 		dirname: (p) => PathUtils.parent(p),
 		basename: (p) => PathUtils.filename(p),
+		async readCodexModelsCache(codexHomeOverride = "") {
+			const home = getHomeDir();
+			const base = String(codexHomeOverride || "").trim() || (home ? PathUtils.join(home, ".codex") : "");
+			if (!base) return "";
+			const p = PathUtils.join(base, "models_cache.json");
+			try {
+				return await IOUtils.readUTF8(p);
+			} catch {
+				return "";
+			}
+		},
 		async run({ binaryName, binaryOverride, args, stdin, workdir, extraEnv, timeoutMs = 120000, signal }) {
 			if (signal?.aborted) {
 				const err = new Error("Request cancelled");
@@ -1658,10 +1670,10 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}
 		}
 
-		// Utility actions: Fetch live models (HTTP or agy) + Custom model ID
+		// Utility actions: Fetch live models (HTTP, codex_cli, or agy_cli) + Custom model ID
 		modelMenu.append(makeMenuHeader("More"));
-		if (!mods.isCliProtocol(cfg.protocol) || cfg.protocol === "agy_cli") {
-			modelMenu.append(makeMenuItem("Fetch live model list…", false, async (ev) => {
+		if (!mods.isCliProtocol(cfg.protocol) || cfg.protocol === "agy_cli" || cfg.protocol === "codex_cli") {
+			modelMenu.append(makeMenuItem("Refresh available models…", false, async (ev) => {
 				ev.stopPropagation();
 				modelBtnLabel.textContent = "Fetching models…";
 				modelMenu.style.display = "none";
@@ -2338,8 +2350,10 @@ async function startup({ id, version, rootURI }) {
 		});
 	}
 
-	// Seed independent settings once from llm-for-zotero if fresh/migrating
+	// Seed independent settings once from llm-for-zotero if fresh/migrating,
+	// and preload real Codex CLI models from ~/.codex/models_cache.json (0 subprocesses).
 	ensureIndependentSettingsSeeded();
+	fetchAvailableModels({ protocol: "codex_cli", apiBase: "", codexHome: getConfig().codexHome }).catch(() => {});
 
 	// Expose clean API for prefs.js and diagnostics
 	Zotero.TTSForMath = {

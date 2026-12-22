@@ -129,7 +129,7 @@
 
 			const preset = providers.getPresetById(cfg.providerPreset);
 			const isCli = providers.isCliProtocol(cfg.protocol);
-			const canFetch = !isCli || cfg.protocol === "agy_cli";
+			const canFetch = !isCli || cfg.protocol === "agy_cli" || cfg.protocol === "codex_cli";
 			setMenuValue(presetSel, preset.id);
 			setMenuValue(protocolSel, cfg.protocol);
 			apiBaseIn.value = cfg.apiBase;

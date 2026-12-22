@@ -1012,12 +1012,26 @@ test("parseAgyModelsOutput sorts fast -low models first and buildModelChoices se
 		{ entryId: "runtime:codex", preset: "codex_cli", protocol: "codex_cli", apiBase: "", model: "gpt-6.3-astra", label: "Codex CLI — gpt-6.3-astra" },
 		{ entryId: "runtime:antigravity", preset: "agy_cli", protocol: "agy_cli", apiBase: "", model: "gemini-4-neon-high", label: "Antigravity CLI — gemini-4-neon-high" },
 	];
+	const codexModels = providers.parseCodexModelsCache(JSON.stringify({
+		models: [
+			{ slug: "gpt-6.3-astra", display_name: "GPT-6.3-Astra", visibility: "list", input_modalities: ["text", "image"], description: "Our most capable model." },
+			{ slug: "gpt-6-luna", display_name: "GPT-6-Luna", visibility: "list", input_modalities: ["text", "image"], description: "Fast and affordable model for easier tasks." },
+			{ slug: "gpt-hidden", display_name: "Hidden", visibility: "hide", input_modalities: ["text", "image"] },
+			{ slug: "text-only", display_name: "Text Only", visibility: "list", input_modalities: ["text"] },
+		],
+	}));
+	assert.equal(codexModels.length, 2);
+	assert.equal(codexModels[0].id, "gpt-6-luna", "affordable Codex model should sort first");
+
+	const codexErr = providers.parseCodexJsonl('{"type":"thread.started"}\n{"type":"turn.failed","error":{"message":"Model not supported."}}\n');
+	assert.equal(codexErr.error, "Model not supported.");
+
 	const choices = providers.buildModelChoices(
-		{ providerPreset: "codex_cli", protocol: "codex_cli", apiBase: "", model: "gpt-5.4-mini" },
+		{ providerPreset: "codex_cli", protocol: "codex_cli", apiBase: "", model: "gpt-6-luna" },
 		llmConfigs,
-		[]
+		codexModels
 	);
-	assert.ok(choices.forCurrentBackend.some((m) => m.id === "gpt-5.4-mini"));
+	assert.ok(choices.forCurrentBackend.some((m) => m.id === "gpt-6-luna"));
 	assert.ok(choices.forCurrentBackend.some((m) => m.id === "gpt-6.3-astra"));
 	assert.equal(choices.otherBackends.length, 1);
 	assert.equal(choices.otherBackends[0].protocol, "agy_cli");
