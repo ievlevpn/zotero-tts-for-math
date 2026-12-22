@@ -1,0 +1,239 @@
+/* Speech style presets and prompt construction for TTS for Math.
+ * Pure JS (no Zotero globals), testable directly in Node.
+ */
+
+const STYLE_PRESETS = {
+	natural: {
+		id: "natural",
+		label: "Natural Spoken Math",
+		summary: "Reads formulas the way a mathematician speaks in a lecture.",
+		instructions: [
+			"Speak formulas naturally for TTS like a mathematician in a seminar.",
+			"Long display equations: add short pauses (commas or '...') ONLY at major seams (after 'equals', between big factors, before integrals/sums/quantifiers), never inside a term.",
+			"Context disambiguation: state case/font ONLY when colliding nearby ('capital Gamma' vs 'gamma', 'calligraphic A'); read bold by role ('vector x', 'matrix A'); resolve parens/bars/stars from context.",
+			"TTS phonetics: 'ksee' (xi), 'fie' (phi), 'sigh' (psi), 'mew' (mu), 'kai' (chi), 'ayta' (eta), 'row' (rho), 'little ell' (script l), 'Lee' (Lie); space 'd x'/'d t'; comma after bare 'a' before a word ('a,').",
+			"Strict fidelity: no added commentary, never drop quantifiers, negations, bounds, or indices."
+		].join("\n"),
+	},
+	literal: {
+		id: "literal",
+		label: "Literal / Exact",
+		summary: "Symbol-by-symbol reading with explicit grouping for careful listening.",
+		instructions: [
+			"Convert each mathematical formula into a precise, symbol-by-symbol spoken transcription suitable for text-to-speech.",
+			"Preserve every index, bound, quantifier, operator, and grouping explicitly (e.g. 'open parenthesis a plus b close parenthesis squared', 'sum from i equals 1 to n of a sub i').",
+			"Spell out all symbols and Greek letters in plain speakable words — never emit LaTeX syntax, backslashes, or non-ASCII math symbols.",
+			"For inline formulas, produce only the exact phrase replacing [F#] in its sentence.",
+			"For display equations, omit trailing equation numbers such as (1.4)."
+		].join("\n"),
+	},
+	intuitive: {
+		id: "intuitive",
+		label: "Intuitive / Conceptual",
+		summary: "Concise conceptual summary for heavy display equations; natural speech for short inline math.",
+		instructions: [
+			"Convert each mathematical formula into listener-friendly spoken prose for text-to-speech.",
+			"For short inline expressions, read them naturally so they fit smoothly into the [F#] slot of the sentence.",
+			"For long or multi-line display equations, give a concise conceptual description of what the equation states or defines (1–2 natural spoken sentences) rather than reading every single index and parenthesis verbatim.",
+			"Never emit LaTeX syntax, backslashes, or math symbols — use plain spoken words only.",
+			"Omit equation numbers like (3.1) unless referring to the equation by number helps clarity."
+		].join("\n"),
+	},
+	brief: {
+		id: "brief",
+		label: "Brief / Skim",
+		summary: "Ultra-short descriptions for fast listening.",
+		instructions: [
+			"Convert each mathematical formula into a very brief spoken phrase for fast text-to-speech listening.",
+			"For inline formulas, use the shortest natural spoken form that fits the [F#] slot (e.g. 'x sub n', 'L 2 norm of u').",
+			"For display equations, summarize in one short clause (at most 12 words), e.g. 'an integral identity for A sub s t' or 'the definition of the energy functional'.",
+			"Use plain spoken words only — no LaTeX or Unicode math symbols."
+		].join("\n"),
+	},
+	custom: {
+		id: "custom",
+		label: "Custom",
+		summary: "Use your own custom prompt instructions.",
+		instructions: "Convert each mathematical formula into clear spoken text suitable for text-to-speech. Use plain words only, no LaTeX or raw symbols.",
+	},
+};
+
+const STYLE_ORDER = ["natural", "literal", "intuitive", "brief", "custom"];
+
+function fnv1aHex(str) {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < str.length; i++) {
+		h ^= str.charCodeAt(i);
+		h = Math.imul(h, 0x01000193) >>> 0;
+	}
+	return h.toString(16).padStart(8, "0");
+}
+
+function resolveStylePrompt(config = {}) {
+	const presetId = STYLE_PRESETS[config.stylePreset] ? config.stylePreset : "natural";
+	const preset = STYLE_PRESETS[presetId];
+	const base = presetId === "custom" && typeof config.customPrompt === "string" && config.customPrompt.trim()
+		? config.customPrompt.trim()
+		: preset.instructions;
+	const extra = typeof config.extraInstructions === "string" ? config.extraInstructions.trim() : "";
+	const full = extra ? `${base}\n\nAdditional user preferences:\n${extra}` : base;
+	return {
+		presetId,
+		label: preset.label,
+		prompt: full,
+		styleHash: `${presetId}-${fnv1aHex(full)}`,
+	};
+}
+
+const TABLE_STYLE_RULES = {
+	natural: "For purple table crops (T): do NOT recite disconnected column headers or dump a raw wall of numbers. If a Caption is given in context, Read Aloud already spoke it — do NOT repeat the caption verbatim; begin directly with what the rows/columns compare, then read key rows naturally pairing each value with its row and column header (or for >5 rows/many columns, summarize structure, standout/best values, and main trends in 2–5 clear spoken sentences). Verbalize all math symbols/units.",
+	literal: "For purple table crops (T): if a Caption is given in context, do NOT repeat it verbatim. Read the table systematically row by row, stating the row label and repeating the column header before each cell value in plain spoken words (verbalizing all math symbols, signs, and units).",
+	intuitive: "For purple table crops (T): if a Caption is given in context, do NOT repeat it verbatim. Give a concise 2–3 sentence spoken takeaway describing the standout/best results and main pattern without reciting every cell.",
+	brief: "For purple table crops (T): without repeating the caption, summarize the table's main takeaway in one short spoken sentence (under 25 words).",
+	custom: "For purple table crops (T): without repeating any Caption in context, narrate the table clearly for TTS by pairing values with their row and column headers (or summarizing key trends if large) in plain spoken words.",
+};
+
+function buildSystemPrompt(styleConfig, options = {}) {
+	const resolved = resolveStylePrompt(styleConfig);
+	const hasTables = !!options.hasTables;
+	const badgeLegend = hasTables
+		? "blue=display math, teal=inline math, purple=table"
+		: "blue=display, teal=inline";
+	const parts = [
+		`Transcribe cropped PDF ${hasTables ? "formulas and tables" : "formulas"} ([F1], [F2], ...; ${badgeLegend}) for TTS. Context shows [F] where the item sits.`,
+		"",
+		resolved.prompt,
+	];
+	if (hasTables) {
+		parts.push("", TABLE_STYLE_RULES[resolved.presetId] || TABLE_STYLE_RULES.natural);
+	}
+	parts.push(
+		"",
+		"Output rules:",
+		"- Return ONLY valid JSON {\"F1\":\"...\",...} for every listed ID.",
+		"- Plain spoken words and standard punctuation only: no markdown, backticks, $, LaTeX, ASCII ops (=,<,>,|), or Unicode math/Greek.",
+		"- Inline: fit [F] grammatically without repeating outside words. Omit bare equation numbers like (2.3) (return \"\")."
+	);
+	return parts.join("\n");
+}
+
+function escapeRegExp(s) {
+	return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Select up to `maxEntries` recurring notation pairs already translated in this
+// document that actually appear in the current batch (0 tokens when none apply).
+function buildBatchNotationGlossary(visualIndex, manifestItems, maxEntries = 10) {
+	if (!visualIndex || !visualIndex.size || !Array.isArray(manifestItems) || !manifestItems.length) {
+		return [];
+	}
+	// Group by rawText; skip ambiguous rawText that has conflicting spoken forms
+	const byRaw = new Map();
+	for (const [key, spoken] of visualIndex.entries()) {
+		const sep = key.indexOf("\u0000");
+		if (sep <= 0) continue;
+		const raw = key.slice(0, sep).trim();
+		const cleanSpoken = String(spoken || "").trim();
+		if (!raw || !cleanSpoken || raw.length > 20 || cleanSpoken.length > 48) continue;
+		// Skip trivial single ASCII letters (too ambiguous across fonts)
+		if (/^[A-Za-z0-9]$/.test(raw)) continue;
+		const existing = byRaw.get(raw);
+		if (existing === undefined) {
+			byRaw.set(raw, cleanSpoken);
+		} else if (existing !== cleanSpoken) {
+			byRaw.set(raw, null); // ambiguous across fonts/contexts
+		}
+	}
+	if (!byRaw.size) return [];
+
+	const haystack = manifestItems
+		.map((m) => `${m.rawText || ""} ${m.context || ""}`)
+		.join("\n");
+
+	const out = [];
+	for (const [symbol, spoken] of byRaw.entries()) {
+		if (!spoken) continue;
+		const isAsciiWord = /^[A-Za-z0-9]+$/.test(symbol);
+		const matches = isAsciiWord
+			? new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(symbol)}(?![A-Za-z0-9])`).test(haystack)
+			: haystack.includes(symbol);
+		if (matches) {
+			out.push({ symbol, spoken });
+			if (out.length >= maxEntries) break;
+		}
+	}
+	return out;
+}
+
+function buildBatchUserPrompt(items, options = {}) {
+	const first = items[0]?.badge || "F1";
+	const last = items[items.length - 1]?.badge || `F${items.length}`;
+	const lines = [];
+	const glossary = Array.isArray(options.glossary) ? options.glossary : [];
+	if (glossary.length) {
+		const pairs = glossary.map((g) => `${g.symbol}="${g.spoken}"`).join("; ");
+		lines.push(`Notation (stay consistent): ${pairs}`);
+	}
+	lines.push(`Transcribe ${first}..${last} as JSON:`);
+	for (const item of items) {
+		const tag = item.kind === "table" ? "T" : item.kind === "display" ? "D" : "I";
+		lines.push(item.context ? `${item.badge}(${tag}): ${item.context}` : `${item.badge}(${tag})`);
+	}
+	return lines.join("\n");
+}
+
+// Robustly parse a JSON object returned by an LLM (handles fenced code blocks
+// and stray leading/trailing prose).
+function parseBatchResponseJson(text, expectedBadges) {
+	if (typeof text !== "string" || !text.trim()) {
+		throw new Error("Model returned an empty response");
+	}
+	let cleaned = text.trim();
+	const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+	if (fence) cleaned = fence[1].trim();
+
+	let parsed = null;
+	try {
+		parsed = JSON.parse(cleaned);
+	} catch {
+		const first = cleaned.indexOf("{");
+		const last = cleaned.lastIndexOf("}");
+		if (first >= 0 && last > first) {
+			parsed = JSON.parse(cleaned.slice(first, last + 1));
+		} else {
+			throw new Error("Could not find a JSON object in model response");
+		}
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		throw new Error("Model response JSON must be an object mapping badge IDs to strings");
+	}
+
+	const out = {};
+	for (const badge of expectedBadges) {
+		const raw = parsed[badge] ?? parsed[`[${badge}]`];
+		if (typeof raw === "string") {
+			out[badge] = sanitizeSpokenText(raw);
+		}
+	}
+	return out;
+}
+
+function sanitizeSpokenText(s) {
+	return String(s || "")
+		.replace(/\s+/g, " ")
+		.replace(/^\s+|\s+$/g, "");
+}
+
+if (typeof module !== "undefined" && module.exports) {
+	module.exports = {
+		STYLE_PRESETS,
+		STYLE_ORDER,
+		fnv1aHex,
+		resolveStylePrompt,
+		buildSystemPrompt,
+		buildBatchNotationGlossary,
+		buildBatchUserPrompt,
+		parseBatchResponseJson,
+		sanitizeSpokenText,
+	};
+}

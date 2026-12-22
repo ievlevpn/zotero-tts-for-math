@@ -1,0 +1,389 @@
+/* Preferences pane controller for TTS for Math.
+ * Runs in the Zotero Settings window; deferred via MutationObserver because
+ * Zotero loads pane scripts before inserting prefs.xhtml markup.
+ */
+{
+	function formatBytes(n) {
+		if (!n) return "0 B";
+		if (n < 1024) return `${n} B`;
+		if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+		return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+	}
+
+	function setMenuValue(menulist, value) {
+		if (!menulist) return;
+		const strVal = String(value ?? "");
+		menulist.setAttribute("value", strVal);
+		if (typeof menulist.appendItem === "function") {
+			menulist.value = strVal;
+			const popup = menulist.menupopup || menulist.querySelector("menupopup");
+			if (popup && (!menulist.selectedItem || menulist.selectedItem.getAttribute("value") !== strVal)) {
+				const match = [...popup.children].find((m) => m.getAttribute("value") === strVal);
+				if (match) menulist.selectedItem = match;
+			}
+		}
+	}
+
+	function setMenuOptions(menulist, items, selectedValue) {
+		if (!menulist) return;
+		if (typeof menulist.removeAllItems === "function" && typeof menulist.appendItem === "function") {
+			menulist.removeAllItems();
+			for (const { value, label } of items) {
+				menulist.appendItem(label, value);
+			}
+			if (selectedValue !== undefined) {
+				setMenuValue(menulist, selectedValue);
+			}
+			return;
+		}
+		// Fallback if MozMenuList custom element hasn't upgraded yet
+		let popup = menulist.querySelector("menupopup");
+		if (!popup) {
+			popup = document.createXULElement("menupopup");
+			menulist.appendChild(popup);
+		}
+		popup.replaceChildren();
+		for (const { value, label } of items) {
+			const mi = document.createXULElement("menuitem");
+			mi.setAttribute("label", label);
+			mi.setAttribute("value", value);
+			popup.appendChild(mi);
+		}
+		if (selectedValue !== undefined) {
+			setMenuValue(menulist, selectedValue);
+		}
+	}
+
+	function init() {
+		const api = Zotero.TTSForMath;
+		if (!api) return;
+		const { providers, styles, cache, getConfig, setPref, testConnection, clearAllCache, getCacheStats } = api;
+		const el = (id) => document.getElementById(id);
+
+		const importRow = el("tfm-import-row");
+		const useLlmCb = el("tfm-use-llmforzotero");
+		const importSel = el("tfm-import-select");
+		const importCopyBtn = el("tfm-import-btn");
+		const llmHintEl = el("tfm-llmforzotero-hint");
+		const customGrid = el("tfm-custom-provider-grid");
+
+		const presetSel = el("tfm-preset");
+		const protocolSel = el("tfm-protocol");
+		const apiBaseLabel = el("tfm-apibase-label");
+		const apiBaseIn = el("tfm-apibase");
+		const apiKeyLabel = el("tfm-apikey-label");
+		const apiKeyWrap = el("tfm-apikey-wrap");
+		const apiKeyIn = el("tfm-apikey");
+		const apiKeyToggle = el("tfm-apikey-toggle");
+		const cliPathLabel = el("tfm-clipath-label");
+		const cliPathIn = el("tfm-clipath");
+		const modelIn = el("tfm-model");
+		const fetchBtn = el("tfm-fetch-models");
+		const modelsPickerRow = el("tfm-models-picker-row");
+		const modelsPicker = el("tfm-models-picker");
+		const helperEl = el("tfm-provider-helper");
+		const testBtn = el("tfm-test-btn");
+		const testStatus = el("tfm-test-status");
+
+		const styleSel = el("tfm-style-preset");
+		const customPromptIn = el("tfm-custom-prompt");
+		const extraIn = el("tfm-extra-instructions");
+		const styleSummary = el("tfm-style-summary");
+		const styleResetBtn = el("tfm-style-reset");
+
+		const enabledCb = el("tfm-enabled");
+		const displayCb = el("tfm-include-display");
+		const inlineCb = el("tfm-include-inline");
+		const tablesCb = el("tfm-include-tables");
+		const localLexiconCb = el("tfm-local-lexicon");
+		const autoJitCb = el("tfm-auto-jit");
+		const batchSizeIn = el("tfm-batch-size");
+		const concurrencyIn = el("tfm-concurrency");
+		const prefetchIn = el("tfm-prefetch-pages");
+		const scaleIn = el("tfm-crop-scale");
+
+		const cacheStatsEl = el("tfm-cache-stats");
+		const tokenStatsEl = el("tfm-token-stats");
+		const cacheClearBtn = el("tfm-cache-clear");
+
+		// Populate presets, protocols & styles into native XUL <menulist> controls
+		setMenuOptions(presetSel, providers.PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label })));
+		setMenuOptions(protocolSel, Object.entries(providers.PROTOCOL_LABELS).map(([value, label]) => ({ value, label })));
+		setMenuOptions(styleSel, styles.STYLE_ORDER.map((id) => ({ value: id, label: styles.STYLE_PRESETS[id].label })));
+
+		const llmConfigs = providers.readLlmForZoteroConfigs((k) => Zotero.Prefs.get(k, true));
+
+		function syncProviderUI(cfg) {
+			const hasLlm = llmConfigs.length > 0;
+			importRow.style.display = hasLlm ? "" : "none";
+
+			const usingLlm = hasLlm && cfg.useLlmForZotero;
+			useLlmCb.checked = usingLlm;
+
+			if (hasLlm) {
+				const activeDefault = llmConfigs.find((c) => c.isActiveRuntime) || llmConfigs.find((c) => c.isLastUsed) || llmConfigs[0];
+				setMenuOptions(
+					importSel,
+					[
+						{ value: "", label: `Follow active setup (${activeDefault.label})` },
+						...llmConfigs.map((item) => ({ value: item.entryId, label: item.label })),
+					],
+					cfg.llmForZoteroEntryId || ""
+				);
+				importSel.disabled = !usingLlm;
+				llmHintEl.textContent = usingLlm
+					? `Active: ${cfg.providerLabel || activeDefault.label}. Uncheck above to configure a standalone provider.`
+					: "Unchecked: using your standalone provider settings below.";
+			}
+
+			const preset = providers.getPresetById(cfg.providerPreset);
+			const isCli = providers.isCliProtocol(cfg.protocol);
+			setMenuValue(presetSel, preset.id);
+			setMenuValue(protocolSel, cfg.protocol);
+			apiBaseIn.value = cfg.apiBase;
+			apiKeyIn.value = cfg.apiKey;
+			cliPathIn.value = cfg.cliPath || "";
+			modelIn.value = cfg.model;
+			helperEl.textContent = preset.helperText || "";
+
+			// Hide HTTP-only fields when a keyless CLI protocol is active
+			apiBaseLabel.style.display = isCli ? "none" : "";
+			apiBaseIn.style.display = isCli ? "none" : "";
+			apiKeyLabel.style.display = isCli ? "none" : "";
+			apiKeyWrap.style.display = isCli ? "none" : "";
+			cliPathLabel.style.display = isCli ? "" : "none";
+			cliPathIn.style.display = isCli ? "" : "none";
+			fetchBtn.style.display = isCli ? "none" : "";
+
+			// Dim & disable standalone inputs while live-synced to llm-for-zotero
+			customGrid.style.opacity = usingLlm ? "0.6" : "1";
+			for (const ctrl of [presetSel, protocolSel, apiBaseIn, apiKeyIn, cliPathIn, modelIn, fetchBtn]) {
+				ctrl.disabled = usingLlm;
+			}
+			if (usingLlm || isCli) modelsPickerRow.style.display = "none";
+		}
+
+		function syncStyleUI(cfg) {
+			const preset = styles.STYLE_PRESETS[cfg.stylePreset] || styles.STYLE_PRESETS.natural;
+			setMenuValue(styleSel, preset.id);
+			const isCustom = preset.id === "custom";
+			customPromptIn.value = isCustom ? (cfg.customPrompt || preset.instructions) : preset.instructions;
+			customPromptIn.readOnly = !isCustom;
+			extraIn.value = cfg.extraInstructions || "";
+			styleSummary.textContent = isCustom
+				? "Edit the full prompt instructions above."
+				: `${preset.summary} (Select "Custom" to edit the base prompt, or add extra instructions below.)`;
+		}
+
+		function loadAll() {
+			const cfg = getConfig();
+			syncProviderUI(cfg);
+			syncStyleUI(cfg);
+			enabledCb.checked = cfg.enabled;
+			displayCb.checked = cfg.includeDisplay;
+			inlineCb.checked = cfg.includeInline;
+			tablesCb.checked = cfg.includeTables;
+			localLexiconCb.checked = cfg.useLocalLexicon;
+			autoJitCb.checked = cfg.autoJit;
+			batchSizeIn.value = String(cfg.batchSize);
+			concurrencyIn.value = String(cfg.concurrency);
+			prefetchIn.value = String(cfg.prefetchPages);
+			scaleIn.value = String(cfg.cropScale);
+		}
+
+		loadAll();
+
+		// LLM for Zotero live-pull & copy-to-custom controls
+		useLlmCb.addEventListener("change", () => {
+			setPref("useLlmForZotero", useLlmCb.checked);
+			loadAll();
+		});
+		importSel.addEventListener("command", () => {
+			setPref("llmForZoteroEntryId", importSel.value);
+			loadAll();
+		});
+		importCopyBtn.addEventListener("click", () => {
+			const chosen = providers.pickLlmForZoteroConfig((k) => Zotero.Prefs.get(k, true), importSel.value);
+			if (!chosen) return;
+			setPref("useLlmForZotero", false);
+			setPref("providerPreset", chosen.preset);
+			setPref("protocol", chosen.protocol);
+			setPref("apiBase", chosen.apiBase);
+			setPref("apiKey", chosen.apiKey);
+			setPref("cliPath", chosen.cliPath || "");
+			setPref("model", chosen.model || "");
+			loadAll();
+			testStatus.className = "tfm-status ok";
+			testStatus.textContent = `Copied ${chosen.label} into standalone settings.`;
+		});
+
+		// Provider listeners (XUL <menulist> fires "command" on selection)
+		presetSel.addEventListener("command", () => {
+			const preset = providers.getPresetById(presetSel.value);
+			setPref("providerPreset", preset.id);
+			setPref("protocol", preset.defaultProtocol);
+			setPref("apiBase", preset.defaultApiBase);
+			setPref("model", preset.defaultModel);
+			loadAll();
+		});
+		protocolSel.addEventListener("command", () => {
+			setPref("protocol", protocolSel.value);
+			loadAll();
+		});
+		apiBaseIn.addEventListener("change", () => setPref("apiBase", apiBaseIn.value.trim()));
+		apiKeyIn.addEventListener("change", () => setPref("apiKey", apiKeyIn.value.trim()));
+		cliPathIn.addEventListener("change", () => setPref("cliPath", cliPathIn.value.trim()));
+		modelIn.addEventListener("change", () => setPref("model", modelIn.value.trim()));
+
+		apiKeyToggle.addEventListener("click", () => {
+			const hidden = apiKeyIn.type === "password";
+			apiKeyIn.type = hidden ? "text" : "password";
+			apiKeyToggle.textContent = hidden ? "Hide" : "Show";
+		});
+
+		fetchBtn.addEventListener("click", async () => {
+			const cfg = getConfig();
+			fetchBtn.disabled = true;
+			testStatus.className = "tfm-status";
+			testStatus.textContent = "Fetching models…";
+			try {
+				const list = await providers.fetchModelList({
+					protocol: cfg.protocol,
+					apiBase: cfg.apiBase,
+					apiKey: cfg.apiKey,
+				});
+				if (!list.length) {
+					testStatus.className = "tfm-status err";
+					testStatus.textContent = "Endpoint returned no models.";
+					return;
+				}
+				setMenuOptions(
+					modelsPicker,
+					[
+						{ value: "", label: `Select a model (${list.length} found)…` },
+						...list.map((id) => ({ value: id, label: id })),
+					],
+					""
+				);
+				modelsPickerRow.style.display = "";
+				testStatus.className = "tfm-status ok";
+				testStatus.textContent = `Loaded ${list.length} models.`;
+			} catch (e) {
+				testStatus.className = "tfm-status err";
+				testStatus.textContent = String(e?.message || e);
+			} finally {
+				fetchBtn.disabled = false;
+			}
+		});
+
+		modelsPicker.addEventListener("command", () => {
+			if (!modelsPicker.value) return;
+			modelIn.value = modelsPicker.value;
+			setPref("model", modelsPicker.value);
+		});
+
+		testBtn.addEventListener("click", async () => {
+			const cfg = getConfig();
+			testBtn.disabled = true;
+			testStatus.className = "tfm-status";
+			testStatus.textContent = "Testing connection…";
+			try {
+				const res = await testConnection();
+				const tok = res.usage ? ` · ${cache.formatUsageSummary(res.usage)}` : "";
+				testStatus.className = "tfm-status ok";
+				testStatus.textContent = `Connected (${cfg.providerLabel || cfg.model || cfg.protocol}): ${res.text.trim().slice(0, 50)}${tok}`;
+			} catch (e) {
+				testStatus.className = "tfm-status err";
+				testStatus.textContent = String(e?.message || e);
+			} finally {
+				testBtn.disabled = false;
+			}
+		});
+
+		// Style listeners
+		styleSel.addEventListener("command", () => {
+			setPref("stylePreset", styleSel.value);
+			syncStyleUI(getConfig());
+		});
+		customPromptIn.addEventListener("change", () => {
+			if (styleSel.value === "custom") {
+				setPref("customPrompt", customPromptIn.value);
+			}
+		});
+		extraIn.addEventListener("change", () => setPref("extraInstructions", extraIn.value.trim()));
+		styleResetBtn.addEventListener("click", () => {
+			setPref("stylePreset", "natural");
+			setPref("customPrompt", styles.STYLE_PRESETS.custom.instructions);
+			setPref("extraInstructions", "");
+			syncStyleUI(getConfig());
+		});
+
+		// Detection & batching listeners
+		enabledCb.addEventListener("change", () => setPref("enabled", enabledCb.checked));
+		displayCb.addEventListener("change", () => setPref("includeDisplay", displayCb.checked));
+		inlineCb.addEventListener("change", () => setPref("includeInline", inlineCb.checked));
+		tablesCb.addEventListener("change", () => setPref("includeTables", tablesCb.checked));
+		localLexiconCb.addEventListener("change", () => setPref("useLocalLexicon", localLexiconCb.checked));
+		autoJitCb.addEventListener("change", () => setPref("autoJit", autoJitCb.checked));
+		batchSizeIn.addEventListener("change", () => {
+			const v = Math.max(4, Math.min(48, parseInt(batchSizeIn.value, 10) || 28));
+			batchSizeIn.value = String(v);
+			setPref("batchSize", v);
+		});
+		concurrencyIn.addEventListener("change", () => {
+			const v = Math.max(1, Math.min(6, parseInt(concurrencyIn.value, 10) || 3));
+			concurrencyIn.value = String(v);
+			setPref("concurrency", v);
+		});
+		prefetchIn.addEventListener("change", () => {
+			const v = Math.max(0, Math.min(5, parseInt(prefetchIn.value, 10) || 2));
+			prefetchIn.value = String(v);
+			setPref("prefetchPages", v);
+		});
+		scaleIn.addEventListener("change", () => {
+			const v = Math.max(1.25, Math.min(3.5, parseFloat(scaleIn.value) || 1.65));
+			scaleIn.value = String(v);
+			setPref("cropScale", v);
+		});
+
+		// Cache & lifetime token usage stats
+		async function refreshCacheStats() {
+			try {
+				const st = await getCacheStats();
+				cacheStatsEl.textContent = `${st.count} cached document${st.count === 1 ? "" : "s"} · ${st.totalFormulas || 0} cached formulas (${formatBytes(st.totalBytes)}) in ${st.dir}`;
+				tokenStatsEl.textContent = st.usage?.calls
+					? `Recorded token usage (all cached PDFs): ${cache.formatUsageSummary(st.usage, st.totalFormulas)}`
+					: "Recorded token usage: 0 tokens so far.";
+			} catch (e) {
+				cacheStatsEl.textContent = "Unable to read cache stats.";
+			}
+		}
+		refreshCacheStats();
+		cacheClearBtn.addEventListener("click", async () => {
+			cacheClearBtn.disabled = true;
+			try {
+				await clearAllCache();
+				await refreshCacheStats();
+			} finally {
+				cacheClearBtn.disabled = false;
+			}
+		});
+	}
+
+	const start = () => {
+		if (!document.getElementById("tfm-preset")) return false;
+		try {
+			init();
+		} catch (e) {
+			Zotero.debug("TTS for Math: prefs pane failed - " + ((e && e.stack) || e));
+		}
+		return true;
+	};
+
+	if (!start()) {
+		const obs = new MutationObserver(() => {
+			if (start()) obs.disconnect();
+		});
+		obs.observe(document, { childList: true, subtree: true });
+	}
+}

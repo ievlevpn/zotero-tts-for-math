@@ -1,0 +1,20 @@
+{
+	"manifest_version": 2,
+	"name": "TTS for Math",
+	"version": "0.1.0",
+	"description": "Enhances Zotero Read Aloud and OpenReader with AI-generated spoken descriptions of mathematical formulas (display and inline) and PDF tables, using batched crops and persistent per-PDF caching.",
+	"homepage_url": "https://github.com/ievlevpn/zotero-tts-for-math",
+	"author": "Pavel Ievlev",
+	"icons": {
+		"48": "icon.svg",
+		"96": "icon.svg"
+	},
+	"applications": {
+		"zotero": {
+			"id": "tts-for-math@local",
+			"update_url": "https://raw.githubusercontent.com/ievlevpn/zotero-tts-for-math/master/update.json",
+			"strict_min_version": "6.999",
+			"strict_max_version": "11.*"
+		}
+	}
+}

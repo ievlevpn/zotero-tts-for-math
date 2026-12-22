@@ -1,0 +1,110 @@
+<vbox xmlns="http://www.mozilla.org/keymaster/gatekeeper/there.is.only.xul"
+      xmlns:html="http://www.w3.org/1999/xhtml">
+	<groupbox>
+		<html:h2>AI Provider</html:h2>
+		<html:p class="tfm-hint">Works without an API key via Codex CLI, Claude Code CLI, Gemini CLI, or Ollama — or with any OpenAI / Anthropic / Gemini API key. Formulas are cropped into labeled batches so only formulas (never full pages) are sent.</html:p>
+
+		<html:div id="tfm-import-row" class="tfm-row tfm-import-box" style="display: none;">
+			<html:label class="tfm-check">
+				<html:input id="tfm-use-llmforzotero" type="checkbox"/>
+				Use setup directly from LLM for Zotero (supports Codex / Claude CLI without API key)
+			</html:label>
+			<html:div id="tfm-llmforzotero-picker-wrap" class="tfm-inline" style="margin-top: 6px;">
+				<menulist id="tfm-import-select" native="true"><menupopup/></menulist>
+				<html:button id="tfm-import-btn" type="button" class="tfm-small-btn">Copy to custom</html:button>
+			</html:div>
+			<html:p id="tfm-llmforzotero-hint" class="tfm-hint" style="margin: 4px 0 0;"></html:p>
+		</html:div>
+
+		<html:div id="tfm-custom-provider-grid" class="tfm-grid">
+			<html:label for="tfm-preset">Provider preset</html:label>
+			<menulist id="tfm-preset" native="true"><menupopup/></menulist>
+
+			<html:label for="tfm-protocol">Protocol</html:label>
+			<menulist id="tfm-protocol" native="true"><menupopup/></menulist>
+
+			<html:label id="tfm-apibase-label" for="tfm-apibase">API Base URL</html:label>
+			<html:input id="tfm-apibase" type="text" placeholder="https://api.openai.com/v1/responses"/>
+
+			<html:label id="tfm-apikey-label" for="tfm-apikey">API Key</html:label>
+			<html:div id="tfm-apikey-wrap" class="tfm-inline">
+				<html:input id="tfm-apikey" type="password" placeholder="sk-... (not needed for CLI or local Ollama)"/>
+				<html:button id="tfm-apikey-toggle" type="button" class="tfm-small-btn">Show</html:button>
+			</html:div>
+
+			<html:label id="tfm-clipath-label" for="tfm-clipath" style="display: none;">CLI Binary Path</html:label>
+			<html:input id="tfm-clipath" type="text" placeholder="Optional: auto-detected from PATH / ~/.local/bin / Homebrew" style="display: none;"/>
+
+			<html:label for="tfm-model">Model</html:label>
+			<html:div class="tfm-inline">
+				<html:input id="tfm-model" type="text" placeholder="e.g. gpt-5.4-mini, haiku, gemini-2.5-flash (blank = CLI default)"/>
+				<html:button id="tfm-fetch-models" type="button" class="tfm-small-btn">Fetch models</html:button>
+			</html:div>
+		</html:div>
+
+		<html:div id="tfm-models-picker-row" class="tfm-inline tfm-subrow" style="display: none;">
+			<html:label for="tfm-models-picker">Available models:</html:label>
+			<menulist id="tfm-models-picker" native="true"><menupopup/></menulist>
+		</html:div>
+
+		<html:p id="tfm-provider-helper" class="tfm-hint"></html:p>
+
+		<html:div class="tfm-actions">
+			<html:button id="tfm-test-btn" type="button">Test connection</html:button>
+			<html:span id="tfm-test-status" class="tfm-status"></html:span>
+		</html:div>
+	</groupbox>
+
+	<groupbox>
+		<html:h2>Spoken Formula Style</html:h2>
+		<html:div class="tfm-grid">
+			<html:label for="tfm-style-preset">Style preset</html:label>
+			<menulist id="tfm-style-preset" native="true"><menupopup/></menulist>
+
+			<html:label for="tfm-custom-prompt">Style instructions</html:label>
+			<html:textarea id="tfm-custom-prompt" rows="5"></html:textarea>
+
+			<html:label for="tfm-extra-instructions">Extra instructions</html:label>
+			<html:input id="tfm-extra-instructions" type="text" placeholder="Optional: e.g. 'Speak in Russian' or 'Say norm of x instead of double bar x'"/>
+		</html:div>
+		<html:p id="tfm-style-summary" class="tfm-hint"></html:p>
+		<html:div class="tfm-actions">
+			<html:button id="tfm-style-reset" type="button">Reset style to defaults</html:button>
+		</html:div>
+	</groupbox>
+
+	<groupbox>
+		<html:h2>Detection, Batching &amp; Read Aloud</html:h2>
+		<html:div class="tfm-checks">
+			<html:label class="tfm-check"><html:input id="tfm-enabled" type="checkbox"/> Enable spoken formula descriptions for Read Aloud / OpenReader</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-include-display" type="checkbox"/> Enhance display equations</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-include-inline" type="checkbox"/> Enhance inline formulas inside paragraphs</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-include-tables" type="checkbox"/> Enhance tables (narrate tables cleanly instead of garbled cells; keep "Skip PDF tables" off in OpenReader)</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-local-lexicon" type="checkbox"/> Use local math lexicon for simple inline symbols (0 tokens, consistent English phonetics)</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-auto-jit" type="checkbox"/> Auto-enhance uncached pages just-in-time during Read Aloud</html:label>
+		</html:div>
+
+		<html:div class="tfm-grid tfm-compact-grid">
+			<html:label for="tfm-batch-size">Formulas per contact sheet</html:label>
+			<html:input id="tfm-batch-size" type="number" min="4" max="48" step="1"/>
+
+			<html:label for="tfm-concurrency">Parallel batch requests</html:label>
+			<html:input id="tfm-concurrency" type="number" min="1" max="6" step="1"/>
+
+			<html:label for="tfm-prefetch-pages">Just-in-time prefetch pages ahead</html:label>
+			<html:input id="tfm-prefetch-pages" type="number" min="0" max="5" step="1"/>
+
+			<html:label for="tfm-crop-scale">Formula crop zoom (DPI scale)</html:label>
+			<html:input id="tfm-crop-scale" type="number" min="1.25" max="3.5" step="0.05"/>
+		</html:div>
+	</groupbox>
+
+	<groupbox>
+		<html:h2>Cache &amp; Token Usage</html:h2>
+		<html:p id="tfm-cache-stats" class="tfm-hint">Loading cache statistics…</html:p>
+		<html:p id="tfm-token-stats" class="tfm-hint"></html:p>
+		<html:div class="tfm-actions">
+			<html:button id="tfm-cache-clear" type="button">Clear all cached descriptions</html:button>
+		</html:div>
+	</groupbox>
+</vbox>

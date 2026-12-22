@@ -1,0 +1,120 @@
+.tfm-hint {
+	font-size: 12px;
+	opacity: 0.78;
+	margin: 4px 0 8px;
+	line-height: 1.4;
+}
+
+.tfm-grid {
+	display: grid;
+	grid-template-columns: 165px 1fr;
+	gap: 8px 12px;
+	align-items: center;
+	margin-top: 6px;
+}
+
+.tfm-compact-grid {
+	grid-template-columns: 220px 100px;
+	margin-top: 10px;
+}
+
+.tfm-grid label {
+	font-weight: 500;
+	font-size: 12.5px;
+}
+
+.tfm-grid input[type="text"],
+.tfm-grid input[type="password"],
+.tfm-grid input[type="number"],
+.tfm-grid textarea {
+	width: 100%;
+	box-sizing: border-box;
+	padding: 4px 7px;
+	font-size: 12.5px;
+}
+
+.tfm-grid menulist {
+	width: 100%;
+	box-sizing: border-box;
+	margin: 0;
+	font-size: 12.5px;
+}
+
+.tfm-grid textarea {
+	font-family: inherit;
+	resize: vertical;
+	line-height: 1.35;
+}
+
+.tfm-inline {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+	width: 100%;
+}
+
+.tfm-inline input,
+.tfm-inline menulist {
+	flex: 1;
+	min-width: 0;
+	margin: 0;
+}
+
+.tfm-small-btn {
+	flex: 0 0 auto;
+	white-space: nowrap;
+}
+
+.tfm-subrow {
+	margin-top: 6px;
+	padding-left: 177px;
+	box-sizing: border-box;
+}
+
+.tfm-import-box {
+	padding: 8px 10px;
+	margin-bottom: 10px;
+	border: 1px solid rgba(128, 128, 128, 0.3);
+	border-radius: 6px;
+}
+
+.tfm-import-box label {
+	display: block;
+	font-size: 12px;
+	font-weight: 600;
+	margin-bottom: 4px;
+}
+
+.tfm-checks {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	margin-top: 4px;
+}
+
+.tfm-check {
+	display: flex;
+	align-items: center;
+	gap: 7px;
+	font-size: 12.5px;
+	cursor: pointer;
+}
+
+.tfm-actions {
+	display: flex;
+	align-items: center;
+	gap: 10px;
+	margin-top: 8px;
+}
+
+.tfm-status {
+	font-size: 12px;
+}
+
+.tfm-status.ok {
+	color: #16a34a;
+}
+
+.tfm-status.err {
+	color: #dc2626;
+}

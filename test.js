@@ -1,0 +1,960 @@
+#!/usr/bin/env node
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const styles = require("./styles.js");
+const lexicon = require("./lexicon.js");
+const formulas = require("./formulas.js");
+const sprites = require("./sprites.js");
+const providers = require("./providers.js");
+const cache = require("./cache.js");
+
+let passed = 0;
+let failed = 0;
+const queue = [];
+
+function test(name, fn) {
+	queue.push({ name, fn });
+}
+
+// Helper to synthesize a valid Zotero textMap for a horizontal string starting at (x0, y0)
+function makeTextMapForString(text, pageIndex = 0, x0 = 72, y0 = 700, charW = 6, height = 10) {
+	const entries = [];
+	let x = x0;
+	for (const ch of text) {
+		if (/\s/.test(ch)) {
+			x += 3;
+			continue;
+		}
+		entries.push({ rect: [x, y0, x + charW, y0 + height], pageIndex, vertical: false, axisDir: 0 });
+		x += charW;
+	}
+	return formulas.encodeRunData(entries);
+}
+
+function makeTextNode(text, style, pageIndex = 0, x0 = 72, y0 = 700, extra = {}) {
+	const textMap = makeTextMapForString(text, pageIndex, x0, y0);
+	const node = { text, ...extra };
+	if (style && Object.keys(style).length) node.style = style;
+	if (textMap) node.anchor = { textMap };
+	return node;
+}
+
+// --- 1. textMap encode / decode / slice ------------------------------------
+
+test("textMap round-trip preserves exact glyph boxes and counts", () => {
+	const entries = [
+		{ rect: [100, 500, 106, 510], pageIndex: 0, vertical: false, axisDir: 0 },
+		{ rect: [106, 500, 112, 510], pageIndex: 0, vertical: false, axisDir: 0 },
+		{ rect: [118, 500, 124, 510], pageIndex: 0, vertical: false, axisDir: 0 }, // gap of 6
+		{ rect: [72, 486, 79, 496], pageIndex: 0, vertical: false, axisDir: 0 },   // next line (single char)
+	];
+	const encoded = formulas.encodeRunData(entries);
+	const decoded = formulas.buildRunData(formulas.parseTextMap(encoded));
+	assert.equal(decoded.length, 4);
+	assert.deepEqual(decoded[0].rect, [100, 500, 106, 510]);
+	assert.deepEqual(decoded[2].rect, [118, 500, 124, 510]);
+	assert.deepEqual(decoded[3].rect, [72, 486, 79, 496]);
+});
+
+test("textMap strips soft hyphen trailing position just like Zotero", () => {
+	// header = 1 (HEADER_LAST_IS_SOFT_HYPHEN), 3 widths -> 2 decoded glyphs
+	const runs = [[1, 0, 100, 500, 118, 510, 6, 6, 6]];
+	const decoded = formulas.buildRunData(runs);
+	assert.equal(decoded.length, 2);
+});
+
+// --- 2. Formula detection (display & inline) -------------------------------
+
+test("detects Zotero math blocks and misclassified display equations", () => {
+	const structure = {
+		content: [
+			{
+				type: "paragraph",
+				flowClass: "body",
+				content: [makeTextNode("Consider the Gaussian integral on the positive real line.", null, 0, 72, 720)],
+			},
+			{
+				type: "math",
+				flowClass: "body",
+				anchor: { pageRects: [[0, 150, 670, 420, 698]] },
+				content: [makeTextNode("∫ 0 ∞ e −x 2 dx = √π / 2", null, 0, 150, 678)],
+			},
+			{
+				type: "paragraph",
+				flowClass: "body",
+				// Misclassified display equation (paragraph block with heavy math, < 4 prose words)
+				content: [
+					makeTextNode("A", { italic: true }, 0, 180, 620),
+					makeTextNode("s,t", { italic: true, sub: true }, 0, 188, 617),
+					makeTextNode(" = ∫ ∇b(θ) ds", null, 0, 206, 620),
+				],
+			},
+			{
+				type: "paragraph",
+				flowClass: "excluded", // excluded running header should be ignored
+				content: [makeTextNode("α = β + γ", null, 0, 72, 780)],
+			},
+		],
+	};
+
+	const found = formulas.extractFormulasFromSDT(structure);
+	const displays = found.filter((f) => f.kind === "display");
+	assert.equal(displays.length, 2);
+	assert.equal(displays[0].pageIndex, 0);
+	assert.ok(displays[0].context.includes("Gaussian integral"));
+	assert.ok(displays[1].rawText.includes("∇b"));
+});
+
+test("detects inline math spans without catching prose or trailing punctuation", () => {
+	const block = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [
+			makeTextNode("Suppose ", null, 1, 72, 600),
+			makeTextNode("x", { italic: true }, 1, 120, 600),
+			makeTextNode("n", { italic: true, sub: true }, 1, 126, 597),
+			makeTextNode(" → ", null, 1, 134, 600),
+			makeTextNode("x", { italic: true }, 1, 152, 600),
+			makeTextNode(" in ", null, 1, 160, 600),
+			makeTextNode("L", { italic: true }, 1, 182, 600),
+			makeTextNode("2", { sup: true }, 1, 188, 605),
+			makeTextNode("(Ω) for all ", null, 1, 194, 600),
+			makeTextNode("n", { italic: true }, 1, 250, 600),
+			makeTextNode(" ≥ 1.", null, 1, 258, 600),
+		],
+	};
+
+	const found = formulas.detectInlineFormulasInBlock(block, [0]);
+	assert.equal(found.length, 3, `Expected 3 inline formulas, got: ${JSON.stringify(found.map((f) => f.rawText))}`);
+	assert.equal(found[0].rawText, "xn → x");
+	assert.equal(found[0].styledText, "x_n → x");
+	assert.equal(found[1].rawText, "L2(Ω)");
+	assert.equal(found[1].styledText, "L^2(Ω)");
+	assert.equal(found[2].rawText, "n ≥ 1");
+	assert.equal(found[0].pageIndex, 1);
+	assert.ok(found[0].context.includes("Suppose [F] in"));
+
+	// All 3 unambiguous SDT inline formulas should resolve locally at 0 tokens!
+	assert.equal(lexicon.trySpeakSimpleFormula(found[0]).spokenText, "ex sub en to ex");
+	assert.equal(lexicon.trySpeakSimpleFormula(found[1]).spokenText, "ell two of capital omega");
+	assert.equal(lexicon.trySpeakSimpleFormula(found[2]).spokenText, "en is at least one");
+});
+
+test("italicized theorem body does not falsely flag italic prose words", () => {
+	const block = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [
+			makeTextNode("Let ", { italic: true }, 0, 72, 600),
+			makeTextNode("a", { italic: true }, 0, 96, 600),
+			makeTextNode(" continuous sequence ", { italic: true }, 0, 106, 600),
+			makeTextNode("x", { italic: true }, 0, 220, 600),
+			makeTextNode("n", { italic: true, sub: true }, 0, 226, 597),
+			makeTextNode(" satisfy the bound ", { italic: true }, 0, 236, 600),
+			makeTextNode("f", { italic: true }, 0, 340, 600),
+			makeTextNode("(x) = 0.", { italic: true }, 0, 346, 600),
+		],
+	};
+
+	const found = formulas.detectInlineFormulasInBlock(block, [0]);
+	assert.equal(found.length, 2, `Got: ${JSON.stringify(found.map((f) => f.rawText))}`);
+	assert.equal(found[0].rawText, "xn");
+	assert.equal(found[1].rawText, "f(x) = 0");
+});
+
+test("ignores footnotes, citations, and plain numbers", () => {
+	const block = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [
+			makeTextNode("Smith", null, 0, 72, 600),
+			makeTextNode("1", { sup: true }, 0, 102, 605),
+			makeTextNode(" proved in [1, 2] that 2024 holds.", null, 0, 110, 600),
+			makeTextNode("3", { sup: true }, 0, 310, 605, { refs: [{ target: "fn3" }] }),
+		],
+	};
+
+	const found = formulas.detectInlineFormulasInBlock(block, [0]);
+	assert.equal(found.length, 0, `Expected 0 formulas, got: ${JSON.stringify(found.map((f) => f.rawText))}`);
+});
+
+// --- 3. SDT overlay application & restore ----------------------------------
+
+test("applyDescriptionsToSDT preserves prose textMap counts, sets formula pageRects, and restores cleanly", () => {
+	const structure = {
+		content: [
+			{
+				type: "paragraph",
+				flowClass: "body",
+				content: [
+					makeTextNode("We have ", null, 0, 72, 600),
+					makeTextNode("x", { italic: true }, 0, 120, 600),
+					makeTextNode("n", { italic: true, sub: true }, 0, 126, 597),
+					makeTextNode(" → 0 as n grows.", null, 0, 134, 600),
+				],
+			},
+			{
+				type: "math",
+				flowClass: "body",
+				anchor: { pageRects: [[0, 150, 520, 360, 548]] },
+				content: [makeTextNode("∑ a_i = 1", null, 0, 150, 525)],
+			},
+		],
+	};
+
+	const originalParaContent = structure.content[0].content;
+	const originalMathContent = structure.content[1].content;
+
+	const found = formulas.extractFormulasFromSDT(structure);
+	assert.equal(found.length, 2);
+
+	const descMap = {};
+	for (const f of found) {
+		descMap[f.key] = f.kind === "display"
+			? "the sum of a sub i equals one"
+			: "x sub n converges to zero";
+	}
+
+	const applied = formulas.applyDescriptionsToSDT(structure, found, descMap);
+	assert.equal(applied.displayApplied, 1);
+	assert.equal(applied.inlineApplied, 1);
+
+	// Check display block: no textMap, has pageRects, has spoken text
+	const mathNodes = structure.content[1].content;
+	assert.equal(mathNodes.length, 1);
+	assert.equal(mathNodes[0].text, "the sum of a sub i equals one");
+	assert.equal(mathNodes[0].anchor.textMap, undefined);
+	assert.deepEqual(mathNodes[0].anchor.pageRects, [[0, 150, 520, 360, 548]]);
+
+	// Check inline paragraph text and textMap invariants on every prose node
+	const paraText = formulas.getBlockFullText(structure.content[0]);
+	assert.equal(paraText, "We have x sub n converges to zero as n grows.");
+	for (const node of structure.content[0].content) {
+		if (node.anchor?.textMap) {
+			const nonWs = node.text.replace(/\s+/g, "").length;
+			const runCount = formulas.buildRunData(formulas.parseTextMap(node.anchor.textMap)).length;
+			assert.equal(runCount, nonWs, `textMap mismatch for prose node "${node.text}"`);
+		}
+	}
+	const replacedInlineNode = structure.content[0].content.find((n) => n.text === "x sub n converges to zero");
+	assert.ok(replacedInlineNode, "Replaced inline node must exist");
+	assert.equal(replacedInlineNode.anchor.textMap, undefined);
+	assert.ok(Array.isArray(replacedInlineNode.anchor.pageRects) && replacedInlineNode.anchor.pageRects.length >= 1);
+
+	// Restore puts back exact original arrays
+	applied.restore();
+	assert.equal(structure.content[0].content, originalParaContent);
+	assert.equal(structure.content[1].content, originalMathContent);
+});
+
+// --- 4. Contact-sheet batching & visual dedup ------------------------------
+
+test("computeCropBoxPx maps bottom-left PDF coords to top-left canvas with padding", () => {
+	const viewport = { scale: 2, height: 1600 };
+	const box = sprites.computeCropBoxPx([100, 700, 300, 720], "display", viewport, 1200, 1600);
+	assert.equal(box.x, (100 - 10) * 2);
+	assert.equal(box.y, 1600 - (720 + 8) * 2);
+	assert.equal(box.width, (200 + 20) * 2);
+	assert.equal(box.height, (20 + 8 + 11) * 2);
+});
+
+test("planContactSheetBatches 2D shelf-packs inline crops side-by-side and respects limits", () => {
+	const mockCrops = Array.from({ length: 25 }, (_, i) => ({
+		formula: { key: `k${i}`, kind: i % 5 === 0 ? "display" : "inline" },
+		width: i % 5 === 0 ? 800 : 140,
+		height: i % 5 === 0 ? 70 : 26,
+	}));
+	const batches = sprites.planContactSheetBatches(mockCrops, { batchSize: 12, maxSheetHeight: 600, maxSheetWidth: 1000 });
+	assert.ok(batches.length >= 2);
+	const totalItems = batches.reduce((acc, b) => acc + b.items.length, 0);
+	assert.equal(totalItems, 25);
+	// Verify inline crops actually share shelves (same y, increasing x)
+	const sharedShelf = batches.some((b) => {
+		for (let i = 1; i < b.items.length; i++) {
+			if (b.items[i].y === b.items[i - 1].y && b.items[i].x > b.items[i - 1].x) return true;
+		}
+		return false;
+	});
+	assert.ok(sharedShelf, "Inline crops must be shelf-packed side-by-side");
+	for (const b of batches) {
+		assert.ok(b.items.length <= 12);
+		assert.ok(b.height <= 620);
+		assert.equal(b.items[0].badge, "F1");
+		assert.equal(b.items[b.items.length - 1].badge, `F${b.items.length}`);
+	}
+});
+
+test("dedupeVisualCrops merges identical inline formulas, tolerates 1–3 bit jitter, and reuses cross-page visual cache hits", () => {
+	assert.equal(sprites.DEFAULT_MAX_SHEET_WIDTH, 1024);
+	assert.equal(sprites.DEFAULT_MAX_SHEET_HEIGHT, 1024);
+	const crops = [
+		{ formula: { key: "i1", kind: "inline", rawText: "R^d" }, visualHash: "8:abcd000011112222", width: 40, height: 24 },
+		{ formula: { key: "i2", kind: "inline", rawText: "R^d" }, visualHash: "8:abcd000011112223", width: 40, height: 24 }, // 1-bit subpixel jitter
+		{ formula: { key: "i3", kind: "inline", rawText: "R^d" }, visualHash: "8:ffffffffffffffff", width: 40, height: 24 }, // visually distinct
+		{ formula: { key: "i4", kind: "inline", rawText: "L^2" }, visualHash: "6:1234000000000001", width: 32, height: 24 }, // 1-bit from cached visual
+		{ formula: { key: "d1", kind: "display", rawText: "R^d" }, visualHash: "8:abcd000011112222", width: 40, height: 24 }, // display never deduped
+	];
+	const cachedVisual = new Map([["L^2\u00006:1234000000000000", "L two"]]);
+	const { unique, groups, reusedFromCache } = sprites.dedupeVisualCrops(crops, cachedVisual);
+	assert.equal(reusedFromCache.length, 1);
+	assert.equal(reusedFromCache[0].spokenText, "L two");
+	assert.equal(unique.length, 3);
+	assert.equal(groups.get("i1").length, 2);
+	assert.equal(groups.get("i3").length, 1);
+	assert.equal(groups.get("d1").length, 1);
+});
+
+// --- 5. Speech styles & response JSON parser -------------------------------
+
+test("resolveStylePrompt produces distinct styleHash when style or extra instructions change", () => {
+	const a = styles.resolveStylePrompt({ stylePreset: "natural" });
+	const b = styles.resolveStylePrompt({ stylePreset: "brief" });
+	const c = styles.resolveStylePrompt({ stylePreset: "natural", extraInstructions: "Speak in Russian." });
+	assert.notEqual(a.styleHash, b.styleHash);
+	assert.notEqual(a.styleHash, c.styleHash);
+});
+
+test("parseBatchResponseJson handles fenced JSON and bracketed keys", () => {
+	const raw = 'Here is the transcription:\n```json\n{"F1": "x sub n", "[F2]": "alpha   plus   beta"}\n```';
+	const parsed = styles.parseBatchResponseJson(raw, ["F1", "F2"]);
+	assert.deepEqual(parsed, { F1: "x sub n", F2: "alpha plus beta" });
+});
+
+// --- 6. AI Providers (OpenAI, Anthropic, Gemini, llm-for-zotero import) ----
+
+test("resolveChatEndpoint and buildVisionRequest format all 4 protocols accurately", () => {
+	const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
+
+	// OpenAI Chat Completions
+	const oaiChat = providers.buildVisionRequest({
+		protocol: "openai_chat_compat",
+		apiBase: "https://openrouter.ai/api/v1/",
+		apiKey: "sk-or-test",
+		model: "google/gemini-2.5-flash",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrl: dataUrl,
+	});
+	assert.equal(oaiChat.url, "https://openrouter.ai/api/v1/chat/completions");
+	assert.equal(oaiChat.headers.Authorization, "Bearer sk-or-test");
+	assert.equal(oaiChat.body.messages[1].content[1].image_url.url, dataUrl);
+
+	// OpenAI Responses API
+	const oaiResp = providers.buildVisionRequest({
+		protocol: "responses_api",
+		apiBase: "https://api.openai.com/v1/responses",
+		apiKey: "sk-test",
+		model: "gpt-4.1-mini",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrl: dataUrl,
+	});
+	assert.equal(oaiResp.url, "https://api.openai.com/v1/responses");
+	assert.equal(oaiResp.body.input[1].content[1].type, "input_image");
+
+	// Anthropic Messages API
+	const anth = providers.buildVisionRequest({
+		protocol: "anthropic_messages",
+		apiBase: "https://api.anthropic.com/v1",
+		apiKey: "sk-ant-test",
+		model: "claude-haiku-4-5-20251001",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrl: dataUrl,
+	});
+	assert.equal(anth.url, "https://api.anthropic.com/v1/messages");
+	assert.equal(anth.headers["x-api-key"], "sk-ant-test");
+	assert.equal(anth.headers["anthropic-version"], "2023-06-01");
+	assert.equal(anth.body.system[0].cache_control.type, "ephemeral");
+	assert.equal(anth.body.messages[0].content[0].source.data, "iVBORw0KGgo=");
+
+	// Gemini Native API
+	const gem = providers.buildVisionRequest({
+		protocol: "gemini_native",
+		apiBase: "https://generativelanguage.googleapis.com/v1beta",
+		apiKey: "AIza-test",
+		model: "gemini-2.5-flash",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrl: dataUrl,
+	});
+	assert.equal(gem.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent");
+	assert.equal(gem.headers["x-goog-api-key"], "AIza-test");
+	assert.equal(gem.body.contents[0].parts[0].inline_data.mime_type, "image/png");
+	assert.equal(gem.body.generationConfig.thinkingConfig.thinkingBudget, 0);
+
+	// OpenAI Responses reasoning effort cap on gpt-5
+	const gpt5 = providers.buildVisionRequest({
+		protocol: "responses_api",
+		apiBase: "https://api.openai.com/v1/responses",
+		apiKey: "sk-test",
+		model: "gpt-5-mini",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrl: dataUrl,
+	});
+	assert.equal(gpt5.body.reasoning.effort, "low");
+});
+
+test("extractResponseText parses all 4 provider responses and skips Gemini thought parts", () => {
+	assert.equal(
+		providers.extractResponseText("openai_chat_compat", { choices: [{ message: { content: "{\"F1\":\"ok\"}" } }] }),
+		"{\"F1\":\"ok\"}"
+	);
+	assert.equal(
+		providers.extractResponseText("responses_api", { output: [{ content: [{ text: "{\"F1\":\"resp\"}" }] }] }),
+		"{\"F1\":\"resp\"}"
+	);
+	assert.equal(
+		providers.extractResponseText("anthropic_messages", { content: [{ type: "text", text: "{\"F1\":\"anth\"}" }] }),
+		"{\"F1\":\"anth\"}"
+	);
+	assert.equal(
+		providers.extractResponseText("gemini_native", {
+			candidates: [{ content: { parts: [{ thought: true, text: "thinking..." }, { text: "{\"F1\":\"gem\"}" }] } }],
+		}),
+		"{\"F1\":\"gem\"}"
+	);
+});
+
+test("callVisionModel retries transient HTTP 429 and returns parsed text", async () => {
+	let calls = 0;
+	const mockFetch = async () => {
+		calls++;
+		if (calls === 1) {
+			return { ok: false, status: 429, text: async () => JSON.stringify({ error: { message: "rate limited" } }) };
+		}
+		return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: "{\"F1\":\"x squared\"}" } }] }) };
+	};
+
+	const res = await providers.callVisionModel({
+		protocol: "openai_chat_compat",
+		apiBase: "https://api.openai.com/v1",
+		apiKey: "sk-test",
+		model: "gpt-4.1-mini",
+		systemPrompt: "sys",
+		userPrompt: "usr",
+		imageDataUrl: null,
+		fetchFn: mockFetch,
+		maxRetries: 1,
+	});
+	assert.equal(calls, 2);
+	assert.equal(res.text, "{\"F1\":\"x squared\"}");
+});
+
+test("readLlmForZoteroConfigs & pickLlmForZoteroConfig pull active model, respect per-model protocol, and skip non-HTTP modes", () => {
+	const fakePrefs = {
+		"extensions.zotero.llmforzotero.lastUsedModelEntryId": "m-gemini",
+		"extensions.zotero.llmforzotero.modelProviderGroups": JSON.stringify([
+			{
+				id: "p-anth",
+				apiBase: "https://api.anthropic.com/v1",
+				apiKey: "sk-ant-123",
+				authMode: "api_key",
+				providerProtocol: "anthropic_messages",
+				models: [{ id: "m-claude", model: "claude-sonnet-4-5" }],
+			},
+			{
+				id: "p-gem",
+				apiBase: "https://generativelanguage.googleapis.com/v1beta",
+				apiKey: "AIza-123",
+				authMode: "api_key",
+				providerProtocol: "openai_chat_compat",
+				models: [{ id: "m-gemini", model: "gemini-2.5-flash", providerProtocol: "gemini_native" }],
+			},
+			{
+				id: "p-ollama",
+				apiBase: "http://127.0.0.1:11434/v1",
+				apiKey: "",
+				authMode: "api_key",
+				providerProtocol: "openai_chat_compat",
+				models: [{ id: "m-local", model: "qwen2.5vl:7b" }],
+			},
+			{
+				id: "p-web",
+				authMode: "webchat",
+				apiBase: "https://chatgpt.com",
+				models: [{ id: "m-web", model: "gpt-4o" }],
+			},
+			{
+				id: "p-copilot",
+				authMode: "copilot_auth",
+				apiBase: "https://api.githubcopilot.com",
+				models: [{ id: "m-cop", model: "gpt-4o" }],
+			},
+		]),
+	};
+	const getPref = (k) => fakePrefs[k];
+	const imported = providers.readLlmForZoteroConfigs(getPref);
+	assert.equal(imported.length, 3);
+	assert.equal(imported[0].preset, "anthropic");
+	assert.equal(imported[1].protocol, "gemini_native"); // per-model override respected
+	assert.equal(imported[1].isLastUsed, true);
+	assert.equal(imported[2].preset, "ollama"); // local allowed without API key
+
+	const active = providers.pickLlmForZoteroConfig(getPref);
+	assert.equal(active.entryId, "m-gemini");
+	assert.equal(active.model, "gemini-2.5-flash");
+
+	const pinned = providers.pickLlmForZoteroConfig(getPref, "m-claude");
+	assert.equal(pinned.entryId, "m-claude");
+	assert.equal(pinned.model, "claude-sonnet-4-5");
+});
+
+test("readLlmForZoteroConfigs & pickLlmForZoteroConfig auto-pull keyless Codex and Claude CLI runtimes", () => {
+	const fakePrefs = {
+		"extensions.zotero.llmforzotero.conversationSystem": "codex",
+		"extensions.zotero.llmforzotero.enableCodexAppServerMode": true,
+		"extensions.zotero.llmforzotero.codexAppServerModel": "gpt-6.3-astra",
+		"extensions.zotero.llmforzotero.enableClaudeCodeMode": true,
+		"extensions.zotero.llmforzotero.claudeCodeModel": "haiku",
+	};
+	const getPref = (k) => fakePrefs[k];
+	const list = providers.readLlmForZoteroConfigs(getPref);
+	assert.equal(list.length, 2);
+	assert.equal(list[0].protocol, "codex_cli");
+	assert.equal(list[0].model, "gpt-6.3-astra");
+	assert.equal(list[0].isActiveRuntime, true);
+	assert.equal(list[1].protocol, "claude_cli");
+	assert.equal(list[1].model, "haiku");
+
+	const active = providers.pickLlmForZoteroConfig(getPref);
+	assert.equal(active.entryId, "runtime:codex");
+	assert.equal(active.protocol, "codex_cli");
+});
+
+test("callVisionModel dispatches codex_cli and claude_cli cleanly via cliRunner", async () => {
+	const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
+	let capturedCodex = null;
+	let capturedClaude = null;
+	const files = new Map();
+	const mockRunner = {
+		createTempPath: async (prefix, ext) => `/tmp/${prefix}${ext}`,
+		writeTempBinary: async (prefix, ext, bytes) => {
+			const p = `/tmp/${prefix}${ext}`;
+			files.set(p, bytes);
+			return p;
+		},
+		readTempText: async (p) => files.get(p) || "",
+		removeTempFile: async (p) => { files.delete(p); },
+		dirname: (p) => path.dirname(p),
+		basename: (p) => path.basename(p),
+		run: async (opts) => {
+			if (opts.binaryName === "codex") {
+				capturedCodex = opts;
+				const outIdx = opts.args.indexOf("-o");
+				files.set(opts.args[outIdx + 1], '{"F1": "x squared"}');
+				const jsonl = JSON.stringify({
+					type: "turn.completed",
+					usage: { input_tokens: 14311, cached_input_tokens: 11648, output_tokens: 42, reasoning_output_tokens: 10 },
+				}) + "\n";
+				return { stdout: jsonl, stderr: "", exitCode: 0 };
+			}
+			if (opts.binaryName === "claude") {
+				capturedClaude = opts;
+				const parsed = JSON.parse(opts.stdin.trim());
+				assert.equal(parsed.message.content[0].type, "image");
+				return {
+					stdout: JSON.stringify({
+						type: "result",
+						is_error: false,
+						result: '{"F1": "alpha plus beta"}',
+						total_cost_usd: 0.0025,
+						usage: { input_tokens: 500, cache_read_input_tokens: 2000, cache_creation_input_tokens: 100, output_tokens: 60 },
+					}) + "\n",
+					stderr: "",
+					exitCode: 0,
+				};
+			}
+			throw new Error("unexpected binary " + opts.binaryName);
+		},
+	};
+
+	const rCodex = await providers.callVisionModel({
+		protocol: "codex_cli",
+		model: "gpt-6.3-astra",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrls: [dataUrl, dataUrl],
+		cliRunner: mockRunner,
+	});
+	assert.equal(rCodex.text, '{"F1": "x squared"}');
+	assert.equal(capturedCodex.args.filter((a) => a === "-i").length, 2, "must attach both contact sheets");
+	assert.ok(capturedCodex.args.includes("--ignore-user-config"));
+	assert.ok(capturedCodex.args.includes("--json"));
+	assert.equal(rCodex.usage.exact, true);
+	assert.equal(rCodex.usage.inputTokens, 14311);
+	assert.equal(rCodex.usage.cachedInputTokens, 11648);
+	assert.equal(rCodex.usage.uncachedInputTokens, 14311 - 11648);
+	assert.equal(rCodex.usage.outputTokens, 42);
+	assert.equal(files.size, 0, "temp files must be cleaned up");
+
+	const rClaude = await providers.callVisionModel({
+		protocol: "claude_cli",
+		model: "haiku",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrl: dataUrl,
+		cliRunner: mockRunner,
+	});
+	assert.equal(rClaude.text, '{"F1": "alpha plus beta"}');
+	assert.ok(capturedClaude.args.includes("--strict-mcp-config"));
+	assert.ok(capturedClaude.args.includes("--setting-sources"));
+	assert.ok(capturedClaude.args.includes("--disable-slash-commands"));
+	assert.ok(capturedClaude.args.includes("--effort"));
+	assert.equal(rClaude.usage.exact, true);
+	assert.equal(rClaude.usage.inputTokens, 2600); // 500 + 2000 + 100
+	assert.equal(rClaude.usage.cachedInputTokens, 2000);
+	assert.equal(rClaude.usage.uncachedInputTokens, 600);
+	assert.equal(rClaude.usage.outputTokens, 60);
+	assert.equal(rClaude.usage.costUsd, 0.0025);
+});
+
+test("extractHttpUsage & formatUsageSummary report exact provider tokens and clearly label estimates", () => {
+	const anth = providers.extractHttpUsage("anthropic_messages", {
+		usage: { input_tokens: 400, cache_read_input_tokens: 1000, cache_creation_input_tokens: 200, output_tokens: 120 },
+	});
+	assert.equal(anth.inputTokens, 1600);
+	assert.equal(anth.cachedInputTokens, 1000);
+	assert.equal(anth.uncachedInputTokens, 600);
+	assert.equal(anth.exact, true);
+
+	const gem = providers.extractHttpUsage("gemini_native", {
+		usageMetadata: { promptTokenCount: 900, cachedContentTokenCount: 300, candidatesTokenCount: 80, thoughtsTokenCount: 20 },
+	});
+	assert.equal(gem.inputTokens, 900);
+	assert.equal(gem.cachedInputTokens, 300);
+	assert.equal(gem.outputTokens, 100);
+	assert.equal(gem.reasoningTokens, 20);
+
+	const totals = cache.createEmptyUsageTotals();
+	cache.addUsageTotals(totals, anth);
+	const exactSummary = cache.formatUsageSummary(totals, 20);
+	assert.ok(exactSummary.includes("1.60k in (600 new + 1.00k cached)"));
+	assert.ok(!exactSummary.includes("est."));
+
+	const estTotals = cache.createEmptyUsageTotals();
+	cache.addUsageTotals(estTotals, { inputTokens: 800, cachedInputTokens: 0, uncachedInputTokens: 800, outputTokens: 100, totalTokens: 900, exact: false });
+	assert.ok(cache.formatUsageSummary(estTotals, 10).includes("est."));
+});
+
+// --- 7. Persistent Disk Cache ----------------------------------------------
+
+test("cacheStore persists multi-style entries and clears cleanly", async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tfm-cache-test-"));
+	const store = cache.createCacheStore({
+		dir: tmpDir,
+		joinPath: (a, b) => path.join(a, b),
+		ensureDir: async (d) => fs.mkdirSync(d, { recursive: true }),
+		readText: async (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null),
+		writeText: async (p, text) => fs.writeFileSync(p, text, "utf8"),
+		removeFile: async (p) => { if (fs.existsSync(p)) fs.unlinkSync(p); },
+		listFiles: async (d) => {
+			if (!fs.existsSync(d)) return [];
+			return fs.readdirSync(d).map((name) => {
+				const full = path.join(d, name);
+				return { path: full, name, size: fs.statSync(full).size };
+			});
+		},
+	});
+
+	try {
+		await store.putFormulas("doc-hash-1", "natural-1111", [
+			{ key: "b1:0-5:aaaa", kind: "display", pageIndex: 0, rawText: "x^2", spokenText: "x squared" },
+			{ key: "b2:0-3:bbbb", kind: "inline", pageIndex: 0, rawText: "R^d", spokenText: "R to the d", visualHash: "8:abcd" },
+		], { styleLabel: "Natural", model: "gemini-2.5-flash" });
+
+		await store.putFormulas("doc-hash-1", "brief-2222", [
+			{ key: "b1:0-5:aaaa", kind: "display", pageIndex: 0, rawText: "x^2", spokenText: "a quadratic term" },
+		], { styleLabel: "Brief", model: "gemini-2.5-flash" });
+
+		// Evict memory to force reading from disk
+		store.evictMemory();
+		const nat = await store.getStyleEntries("doc-hash-1", "natural-1111");
+		const brf = await store.getStyleEntries("doc-hash-1", "brief-2222");
+		const vis = await store.getVisualIndex("doc-hash-1", "natural-1111");
+		assert.deepEqual(nat, { "b1:0-5:aaaa": "x squared", "b2:0-3:bbbb": "R to the d" });
+		assert.deepEqual(brf, { "b1:0-5:aaaa": "a quadratic term" });
+		assert.equal(vis.get("R^d\u00008:abcd"), "R to the d");
+
+		const st = await store.stats();
+		assert.equal(st.count, 1);
+		assert.ok(st.totalBytes > 0);
+
+		await store.clearDoc("doc-hash-1", "natural-1111");
+		assert.deepEqual(await store.getStyleEntries("doc-hash-1", "natural-1111"), {});
+		assert.deepEqual(await store.getStyleEntries("doc-hash-1", "brief-2222"), { "b1:0-5:aaaa": "a quadratic term" });
+
+		await store.clearAll();
+		assert.equal((await store.stats()).count, 0);
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+test("cacheStore serializes concurrent putFormulas calls without losing entries on disk", async () => {
+	const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "tfm-cache-race-"));
+	let activeWrites = 0;
+	let maxOverlap = 0;
+	const store = cache.createCacheStore({
+		dir: tmpDir,
+		joinPath: (a, b) => path.join(a, b),
+		ensureDir: async (d) => fs.mkdirSync(d, { recursive: true }),
+		readText: async (p) => (fs.existsSync(p) ? fs.readFileSync(p, "utf8") : null),
+		writeText: async (p, text) => {
+			activeWrites++;
+			maxOverlap = Math.max(maxOverlap, activeWrites);
+			await new Promise((r) => setTimeout(r, 15));
+			fs.writeFileSync(p, text, "utf8");
+			activeWrites--;
+		},
+		removeFile: async (p) => { if (fs.existsSync(p)) fs.unlinkSync(p); },
+		listFiles: async () => [],
+	});
+
+	try {
+		await Promise.all([
+			store.putFormulas("doc-race", "natural-1", [{ key: "k1", kind: "display", pageIndex: 0, rawText: "a", spokenText: "alpha" }]),
+			store.putFormulas("doc-race", "natural-1", [{ key: "k2", kind: "display", pageIndex: 1, rawText: "b", spokenText: "beta" }]),
+			store.putFormulas("doc-race", "natural-1", [{ key: "k3", kind: "display", pageIndex: 2, rawText: "c", spokenText: "gamma" }]),
+		]);
+		await store.flush("doc-race");
+		assert.equal(maxOverlap, 1, "disk writes for the same doc must be strictly serialized");
+
+		store.evictMemory();
+		const reloaded = await store.getStyleEntries("doc-race", "natural-1");
+		assert.deepEqual(reloaded, { k1: "alpha", k2: "beta", k3: "gamma" });
+	} finally {
+		fs.rmSync(tmpDir, { recursive: true, force: true });
+	}
+});
+
+// --- 8. Local Math Lexicon & Post-LLM Leak / Drift Checker ----------------
+
+test("trySpeakSimpleFormula resolves whole expressions, phonetic Greek, relations, and pause_after at 0 tokens", () => {
+	// Whole expressions from lecture-board lexicon
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "SU(2)" }).spokenText, "ess you two");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "ℝ^n" }).spokenText, "ar en");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "ℓ^2" }).spokenText, "little ell two");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "2^ℵ0" }).spokenText, "two to the aleph null");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "L^2(Ω)" }).spokenText, "ell two of capital omega");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "n → ∞" }).spokenText, "en goes to infinity");
+
+	// Ear-tested phonetic Greek & simple relations
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "ξ" }).spokenText, "ksee");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "φ" }).spokenText, "fie");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "ψ" }).spokenText, "sigh");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "n ≥ 1" }).spokenText, "en is at least one");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "x_n" }).spokenText, "ex sub en");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "x^2" }).spokenText, "ex squared");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "f(x) = 0", rawText: "f(x) = 0" }).spokenText, "eff of ex equals zero");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "x ∈ ℝ^d", rawText: "x ∈ ℝd" }).spokenText, "ex in ar dee");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "n + 1", rawText: "n + 1" }).spokenText, "en plus one");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "1/2", rawText: "1/2" }).spokenText, "one half");
+	// Bold variables (vectors/matrices) must go to Vision LLM for role disambiguation
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "x_n", rawText: "xn", hasBold: true }), null);
+
+	// `pause_after` comma trick prevents TTS swallowing `a` into an indefinite article
+	assert.equal(
+		lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "x = a", context: "if [F] extends b" }).spokenText,
+		"ex equals A,"
+	);
+	assert.equal(
+		lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "x = a", context: "we get [F]." }).spokenText,
+		"ex equals A"
+	);
+
+	// Display equations and complex inline formulas must ALWAYS go to the Vision LLM
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "display", rawText: "n ≥ 1" }), null);
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "∫ f(x) dx" }), null);
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "‖u‖_{L^2}" }), null);
+
+	// Automatically bypassed for Custom prompts, non-English instructions, or when disabled
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "n ≥ 1" }, { stylePreset: "custom" }), null);
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "n ≥ 1" }, { extraInstructions: "Speak in Russian." }), null);
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "n ≥ 1" }, { useLocalLexicon: false }), null);
+});
+
+test("inspectAndRepairSpoken repairs leaked math/Greek symbols & Lie pronunciation and flags drift/bugs", () => {
+	const r1 = lexicon.inspectAndRepairSpoken("the Lie algebra where $α ≤ β$ and x = 0", "α ≤ β");
+	assert.equal(r1.text, "the Lee algebra where alpha is at most beta and x equals 0");
+	assert.equal(r1.repaired, true);
+	assert.deepEqual(r1.issues, []);
+
+	// Mechanical bracket bug (`of 2`) & dropped negation/quantifier
+	const r2 = lexicon.inspectAndRepairSpoken("a of 2 equals b", "∀x ≠ 0");
+	assert.ok(r2.issues.includes("suspicious-of-number"));
+	assert.ok(r2.issues.includes("possible-dropped-negation"));
+	assert.ok(r2.issues.includes("possible-dropped-quantifier"));
+
+	// Unknown Unicode math symbol gets recorded for lexicon growth
+	const r3 = lexicon.inspectAndRepairSpoken("a ⨂ b", "a ⨂ b");
+	assert.ok(r3.issues.includes("unicode-math-leak"));
+	assert.deepEqual(r3.unknownSymbols, ["⨂"]);
+});
+
+// --- 9. PDF Table Detection, Narration Prompts, Scaling & SDT Overlay ------
+
+test("detects SDT table blocks with caption context, scales tall tables into 1024px sheets, and applies/restores cleanly", () => {
+	const structure = {
+		content: [
+			{
+				type: "caption",
+				flowClass: "body",
+				content: [makeTextNode("Table 1: Accuracy (%) and latency (ms) across methods.", null, 2, 72, 700)],
+			},
+			{
+				type: "table",
+				flowClass: "body",
+				anchor: { pageRects: [[2, 72, 500, 520, 680]] },
+				content: [makeTextNode("Method Acc Time Baseline 78.2 12.3 Ours 85.4 8.1", null, 2, 72, 520)],
+			},
+		],
+	};
+
+	const found = formulas.extractFormulasFromSDT(structure);
+	const tables = found.filter((f) => f.kind === "table");
+	assert.equal(tables.length, 1);
+	assert.equal(tables[0].pageIndex, 2);
+	assert.ok(tables[0].context.includes("Table 1: Accuracy"));
+
+	// Disabled when includeTables: false
+	assert.equal(formulas.extractFormulasFromSDT(structure, { includeTables: false }).filter((f) => f.kind === "table").length, 0);
+
+	// Local lexicon never intercepts tables
+	assert.equal(lexicon.trySpeakSimpleFormula(tables[0]), null);
+
+	// Table prompt is omitted on formula-only batches (0 extra tokens) and included when hasTables: true
+	const formulaSys = styles.buildSystemPrompt({ stylePreset: "natural" }, { hasTables: false });
+	const tableSys = styles.buildSystemPrompt({ stylePreset: "natural" }, { hasTables: true });
+	assert.ok(!formulaSys.includes("purple table crops"));
+	assert.ok(tableSys.includes("purple table crops"));
+
+	const userPrompt = styles.buildBatchUserPrompt([{ badge: "F1", kind: "table", context: tables[0].context }]);
+	assert.ok(userPrompt.includes("F1(T): Caption: Table 1"));
+
+	// Tall table crop scales down to fit within 1024px sheet height
+	const batches = sprites.planContactSheetBatches([
+		{ formula: tables[0], width: 800, height: 1400 },
+	]);
+	assert.equal(batches.length, 1);
+	assert.ok(batches[0].height <= 1040, `Expected table sheet height <= 1040, got ${batches[0].height}`);
+
+	// Apply & restore SDT table overlay cleanly
+	const origTableContent = structure.content[1].content;
+	const spoken = "Table comparing accuracy and latency: Baseline gets 78.2 percent in 12.3 milliseconds; Ours leads at 85.4 percent in 8.1 milliseconds.";
+	const applied = formulas.applyDescriptionsToSDT(structure, found, { [tables[0].key]: spoken });
+	assert.equal(applied.tableApplied, 1);
+	assert.equal(structure.content[1].content.length, 1);
+	assert.equal(structure.content[1].content[0].text, spoken);
+	assert.deepEqual(structure.content[1].content[0].anchor.pageRects, [[2, 72, 500, 520, 680]]);
+
+	applied.restore();
+	assert.equal(structure.content[1].content, origTableContent);
+});
+
+// --- 10. Tier 1 Quality & Efficiency Improvements --------------------------
+
+test("computeTrimBoundsFromPixels trims wide blank margins while preserving padding", () => {
+	// 100x40 white canvas with a small dark 20x10 glyph box at (40..60, 15..25)
+	const w = 100, h = 40;
+	const rgba = new Uint8Array(w * h * 4).fill(255);
+	for (let y = 15; y < 25; y++) {
+		for (let x = 40; x < 60; x++) {
+			const i = (y * w + x) * 4;
+			rgba[i] = 20; rgba[i + 1] = 20; rgba[i + 2] = 20; rgba[i + 3] = 255;
+		}
+	}
+	const b = sprites.computeTrimBoundsFromPixels(rgba, w, h, 4);
+	assert.equal(b.trimmed, true);
+	assert.equal(b.x, 36);
+	assert.equal(b.y, 11);
+	assert.equal(b.width, 28);
+	assert.equal(b.height, 18);
+});
+
+test("lexicon handles decimals, signed exponents, stats, Big-O, and deterministic LaTeX repair", () => {
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "p < 0.05" }).spokenText, "pee is less than 0.05");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "78.2 ± 0.4" }).spokenText, "78.2 plus or minus 0.4");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "R^2 = 0.94" }).spokenText, "ar squared equals 0.94");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "10^{-3}" }).spokenText, "10 to the minus three");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "10^{-1}" }).spokenText, "10 to the minus one");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "f^{-1}" }).spokenText, "eff inverse");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "x = -1" }).spokenText, "ex equals minus one");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "O(n log n)" }).spokenText, "big oh of en log en");
+
+	// Deterministic repair of slipped LaTeX commands
+	const repaired = lexicon.inspectAndRepairSpoken("for all \\alpha \\in \\mathbb{R} where x \\leq \\infty", "∀α ∈ ℝ");
+	assert.equal(repaired.text, "for all alpha in ar where x is at most infinity");
+	assert.deepEqual(repaired.issues, []);
+
+	// Date slash like 3/2024 is NOT misclassified as inline math
+	const dateBlock = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [makeTextNode("Published on 3/2024 in the proceedings.", null, 0, 72, 600)],
+	};
+	assert.equal(formulas.detectInlineFormulasInBlock(dateBlock, [0]).length, 0);
+});
+
+test("buildBatchNotationGlossary injects only batch-relevant consistent symbols, and table captures footnotes", () => {
+	const visualIndex = new Map([
+		["L^2\u00008:aaaa", "ell two"],
+		["Ω\u00004:bbbb", "capital omega"],
+		["unused_sym\u00004:cccc", "should not appear"],
+		["A\u00004:dddd", "ambiguous one"], // 1-char ASCII skipped
+	]);
+	const items = [
+		{ badge: "F1", kind: "display", rawText: "‖u‖_{L^2(Ω)}", context: "on the domain Ω" },
+	];
+	const glossary = styles.buildBatchNotationGlossary(visualIndex, items);
+	assert.equal(glossary.length, 2);
+	const prompt = styles.buildBatchUserPrompt(items, { glossary });
+	assert.ok(prompt.includes('Notation (stay consistent): L^2="ell two"; Ω="capital omega"'));
+	assert.ok(!prompt.includes("unused_sym"));
+
+	// Table note capture + non-repetition rule
+	const tableStruct = {
+		content: [
+			{ type: "caption", flowClass: "body", content: [makeTextNode("Table 2: Ablation study.", null, 0, 72, 700)] },
+			{ type: "table", flowClass: "body", anchor: { pageRects: [[0, 72, 540, 500, 680]] }, content: [makeTextNode("A 1 B 2", null, 0, 72, 560)] },
+			{ type: "paragraph", flowClass: "body", content: [makeTextNode("* p < 0.05; Bold denotes best.", null, 0, 72, 520)] },
+		],
+	};
+	const tbl = formulas.extractFormulasFromSDT(tableStruct).find((f) => f.kind === "table");
+	assert.ok(tbl.context.includes("Caption: Table 2: Ablation study."));
+	assert.ok(tbl.context.includes("Note: * p < 0.05; Bold denotes best."));
+	assert.ok(styles.buildSystemPrompt({ stylePreset: "natural" }, { hasTables: true }).includes("do NOT repeat the caption verbatim"));
+});
+
+test("replaceInlineInSegmentText replaces short variables safely without corrupting prose words", () => {
+	const seg = "Next, we examine x in detail.";
+	const out1 = formulas.replaceInlineInSegmentText(seg, "x", "ex", "…we examine [F] in detail.");
+	assert.equal(out1, "Next, we examine ex in detail.");
+
+	// Even without context, word-boundary guard protects "Next"
+	const out2 = formulas.replaceInlineInSegmentText(seg, "x", "ex", "");
+	assert.equal(out2, "Next, we examine ex in detail.");
+});
+
+// --- Runner ----------------------------------------------------------------
+
+(async () => {
+	for (const { name, fn } of queue) {
+		try {
+			await fn();
+			passed++;
+			console.log(`  PASS  ${name}`);
+		} catch (err) {
+			failed++;
+			console.error(`  FAIL  ${name}\n        ${err.stack || err}`);
+		}
+	}
+	console.log(`\n${passed} passed, ${failed} failed.`);
+	if (failed > 0) process.exit(1);
+})();
