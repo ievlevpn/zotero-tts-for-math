@@ -506,32 +506,43 @@ test("readLlmForZoteroConfigs & pickLlmForZoteroConfig pull active model, respec
 	assert.equal(pinned.model, "claude-sonnet-4-5");
 });
 
-test("readLlmForZoteroConfigs & pickLlmForZoteroConfig auto-pull keyless Codex and Claude CLI runtimes", () => {
+test("readLlmForZoteroConfigs & pickLlmForZoteroConfig auto-pull keyless Codex, Claude, and Antigravity (agy) CLI runtimes", () => {
 	const fakePrefs = {
 		"extensions.zotero.llmforzotero.conversationSystem": "codex",
 		"extensions.zotero.llmforzotero.enableCodexAppServerMode": true,
 		"extensions.zotero.llmforzotero.codexAppServerModel": "gpt-6.3-astra",
 		"extensions.zotero.llmforzotero.enableClaudeCodeMode": true,
 		"extensions.zotero.llmforzotero.claudeCodeModel": "haiku",
+		"extensions.zotero.llmforzotero.enableAntigravityMode": true,
+		"extensions.zotero.llmforzotero.antigravityRuntimeModel": "gemini-4-neon-low",
+		"extensions.zotero.llmforzotero.antigravityBinaryPath": "/Users/test/.local/bin/agy",
 	};
 	const getPref = (k) => fakePrefs[k];
 	const list = providers.readLlmForZoteroConfigs(getPref);
-	assert.equal(list.length, 2);
+	assert.equal(list.length, 3);
 	assert.equal(list[0].protocol, "codex_cli");
 	assert.equal(list[0].model, "gpt-6.3-astra");
 	assert.equal(list[0].isActiveRuntime, true);
 	assert.equal(list[1].protocol, "claude_cli");
 	assert.equal(list[1].model, "haiku");
+	assert.equal(list[2].entryId, "runtime:antigravity");
+	assert.equal(list[2].protocol, "agy_cli");
+	assert.equal(list[2].model, "gemini-4-neon-low");
+	assert.equal(list[2].cliPath, "/Users/test/.local/bin/agy");
 
 	const active = providers.pickLlmForZoteroConfig(getPref);
 	assert.equal(active.entryId, "runtime:codex");
 	assert.equal(active.protocol, "codex_cli");
+
+	const pickedAgy = providers.pickLlmForZoteroConfig(getPref, "runtime:antigravity");
+	assert.equal(pickedAgy.protocol, "agy_cli");
 });
 
 test("callVisionModel dispatches codex_cli and claude_cli cleanly via cliRunner", async () => {
 	const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
 	let capturedCodex = null;
 	let capturedClaude = null;
+	let capturedAgy = null;
 	const files = new Map();
 	const mockRunner = {
 		createTempPath: async (prefix, ext) => `/tmp/${prefix}${ext}`,
@@ -567,6 +578,18 @@ test("callVisionModel dispatches codex_cli and claude_cli cleanly via cliRunner"
 						total_cost_usd: 0.0025,
 						usage: { input_tokens: 500, cache_read_input_tokens: 2000, cache_creation_input_tokens: 100, output_tokens: 60 },
 					}) + "\n",
+					stderr: "",
+					exitCode: 0,
+				};
+			}
+			if (opts.binaryName === "agy") {
+				capturedAgy = opts;
+				return {
+					stdout: JSON.stringify({
+						status: "SUCCESS",
+						response: '{"F1": "little ell two"}',
+						usage: { input_tokens: 18000, cache_read_tokens: 12000, output_tokens: 90, thinking_tokens: 50, total_tokens: 18090 },
+					}),
 					stderr: "",
 					exitCode: 0,
 				};
@@ -613,6 +636,27 @@ test("callVisionModel dispatches codex_cli and claude_cli cleanly via cliRunner"
 	assert.equal(rClaude.usage.uncachedInputTokens, 600);
 	assert.equal(rClaude.usage.outputTokens, 60);
 	assert.equal(rClaude.usage.costUsd, 0.0025);
+
+	const rAgy = await providers.callVisionModel({
+		protocol: "agy_cli",
+		model: "gemini-4-neon-low",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrls: [dataUrl],
+		cliRunner: mockRunner,
+	});
+	assert.equal(rAgy.text, '{"F1": "little ell two"}');
+	assert.ok(capturedAgy.args.includes("--output-format"));
+	assert.ok(capturedAgy.args.includes("--add-dir"));
+	assert.ok(capturedAgy.args.includes("--model"));
+	assert.ok(capturedAgy.args[capturedAgy.args.indexOf("-p") + 1].includes("@/tmp/agy-img-1.png"));
+	assert.equal(rAgy.usage.exact, true);
+	assert.equal(rAgy.usage.inputTokens, 18000);
+	assert.equal(rAgy.usage.cachedInputTokens, 12000);
+	assert.equal(rAgy.usage.uncachedInputTokens, 6000);
+	assert.equal(rAgy.usage.outputTokens, 90);
+	assert.equal(rAgy.usage.reasoningTokens, 50);
+	assert.equal(files.size, 0, "agy temp files must be cleaned up");
 });
 
 test("extractHttpUsage & formatUsageSummary report exact provider tokens and clearly label estimates", () => {
@@ -756,8 +800,9 @@ test("trySpeakSimpleFormula resolves whole expressions, phonetic Greek, relation
 	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "x ∈ ℝ^d", rawText: "x ∈ ℝd" }).spokenText, "ex in ar dee");
 	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "n + 1", rawText: "n + 1" }).spokenText, "en plus one");
 	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "1/2", rawText: "1/2" }).spokenText, "one half");
-	// Bold variables (vectors/matrices) must go to Vision LLM for role disambiguation
+	// Bold variables (vectors/matrices) and ambiguous ASCII `l^2` (`\ell^2` vs `l^2`) must go to Vision LLM
 	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "x_n", rawText: "xn", hasBold: true }), null);
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "l^2", rawText: "l2" }), null);
 
 	// `pause_after` comma trick prevents TTS swallowing `a` into an indefinite article
 	assert.equal(

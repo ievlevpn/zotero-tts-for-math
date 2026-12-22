@@ -183,37 +183,54 @@ function getHomeDir() {
 }
 
 async function resolveCliBinary(Subprocess, binaryName, overridePath, env) {
-	if (overridePath) {
-		try {
-			if (await IOUtils.exists(overridePath)) return overridePath;
-		} catch {}
-	}
 	const home = getHomeDir();
-	const candidates = [];
+	const searchDirs = [];
 	if (home) {
-		candidates.push(
-			PathUtils.join(home, ".local", "bin", binaryName),
-			PathUtils.join(home, ".npm-global", "bin", binaryName),
-			PathUtils.join(home, ".bun", "bin", binaryName),
-			PathUtils.join(home, ".volta", "bin", binaryName),
-			PathUtils.join(home, ".cargo", "bin", binaryName),
-			PathUtils.join(home, "bin", binaryName)
+		searchDirs.push(
+			PathUtils.join(home, ".local", "bin"),
+			PathUtils.join(home, ".antigravity", "antigravity", "bin"),
+			PathUtils.join(home, ".npm-global", "bin"),
+			PathUtils.join(home, ".bun", "bin"),
+			PathUtils.join(home, ".volta", "bin"),
+			PathUtils.join(home, ".cargo", "bin"),
+			PathUtils.join(home, "bin")
 		);
 	}
-	candidates.push(
-		`/opt/homebrew/bin/${binaryName}`,
-		`/usr/local/bin/${binaryName}`,
-		`/usr/bin/${binaryName}`
-	);
-	for (const p of candidates) {
+	searchDirs.push("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin");
+
+	const findByName = async (name) => {
+		for (const dir of searchDirs) {
+			const p = PathUtils.join(dir, name);
+			try {
+				if (await IOUtils.exists(p)) return p;
+			} catch {}
+		}
 		try {
-			if (await IOUtils.exists(p)) return p;
+			return await Subprocess.pathSearch(name, env);
 		} catch {}
+		return null;
+	};
+
+	const rawOverride = String(overridePath || "").trim();
+	if (rawOverride) {
+		const expanded = rawOverride.startsWith("~/") && home
+			? PathUtils.join(home, rawOverride.slice(2))
+			: rawOverride;
+		const isBareName = !expanded.includes("/") && !expanded.includes("\\");
+		if (isBareName) {
+			const foundOverride = await findByName(expanded);
+			if (foundOverride) return foundOverride;
+		} else {
+			try {
+				if (await IOUtils.exists(expanded)) return expanded;
+			} catch {}
+		}
 	}
-	try {
-		return await Subprocess.pathSearch(binaryName, env);
-	} catch {}
-	throw new Error(`Could not find \`${binaryName}\` CLI binary. Install it or set its full path in Settings → TTS for Math.`);
+
+	const found = await findByName(binaryName);
+	if (found) return found;
+	const target = rawOverride || binaryName;
+	throw new Error(`Could not find \`${target}\` CLI binary. Install it or set its full path in Settings → TTS for Math.`);
 }
 
 async function readPipeAll(pipe) {
@@ -273,6 +290,7 @@ function createZoteroCliRunner(tmpDir) {
 			const home = getHomeDir();
 			const extraPaths = [
 				home && PathUtils.join(home, ".local", "bin"),
+				home && PathUtils.join(home, ".antigravity", "antigravity", "bin"),
 				"/opt/homebrew/bin",
 				"/usr/local/bin",
 				home && PathUtils.join(home, ".npm-global", "bin"),

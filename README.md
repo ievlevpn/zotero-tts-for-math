@@ -4,7 +4,7 @@ A Zotero plugin that makes **Read Aloud** and **[OpenReader](https://github.com/
 
 - Handles **display equations**, **inline math**, and **PDF tables**.
 - Works with **Zotero's built-in Read Aloud** and **OpenReader** (`zotero-tts`) without modifying your PDF files on disk.
-- Supports **keyless local CLIs** (Codex CLI, Claude Code CLI, Gemini CLI, Ollama) and **API keys** (OpenAI, Anthropic, Gemini, OpenRouter, custom) — and automatically pulls your setup from **[LLM for Zotero](https://github.com/xujialiu/llm-for-zotero)** if you already use it.
+- Supports **keyless local CLIs** (Codex CLI, Claude Code CLI, Antigravity CLI `agy`, Gemini CLI, Ollama) and **API keys** (OpenAI, Anthropic, Gemini, OpenRouter, custom) — and automatically pulls your setup from **[LLM for Zotero](https://github.com/xujialiu/llm-for-zotero)** if you already use it.
 - Designed to stay **fast and token-efficient**: simple inline math is spoken locally at 0 tokens, and everything else is cropped into tightly packed `1024×1024` batches and cached per PDF.
 
 ---
@@ -43,10 +43,11 @@ Prose keeps Zotero's word-by-word highlighting during Read Aloud, while enhanced
 
 Configure in **Zotero → Settings → TTS for Math**:
 
-- **Automatic sync with LLM for Zotero** — if you already have `llm-for-zotero` installed, TTS for Math automatically detects and uses your active backend (including keyless Codex CLI or Claude Code CLI) with zero extra setup.
+- **Automatic sync with LLM for Zotero** — if you already have `llm-for-zotero` installed, TTS for Math automatically detects and uses your active backend (including keyless Codex CLI, Claude Code CLI, or Antigravity `agy`) with zero extra setup.
 - **No API key required (uses your local CLI login or local server):**
   - **Codex CLI** (`codex exec`)
   - **Claude Code CLI** (`claude -p`)
+  - **Antigravity CLI** (`agy -p`)
   - **Gemini CLI** (`gemini -p`)
   - **Ollama** (local vision models such as `qwen2.5vl`)
 - **Bring your own API key:**

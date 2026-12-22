@@ -3,6 +3,7 @@
  * Keyless CLI protocols (no API key required — uses existing CLI login):
  *   - codex_cli           : `codex exec -i <img.png> -o <out.txt> -`
  *   - claude_cli          : `claude -p --input-format stream-json --output-format stream-json`
+ *   - agy_cli             : `agy --output-format json --effort low --add-dir <dir> -p "@<img.png> ..."`
  *   - gemini_cli          : `gemini -p "@<img.png> ..." -o json`
  *
  * HTTP API protocols (matching llm-for-zotero):
@@ -15,7 +16,7 @@
  * protocol and llm-for-zotero import directly in Node).
  */
 
-const CLI_PROTOCOLS = new Set(["codex_cli", "claude_cli", "gemini_cli"]);
+const CLI_PROTOCOLS = new Set(["codex_cli", "claude_cli", "agy_cli", "gemini_cli"]);
 
 const PROVIDER_PRESETS = [
 	{
@@ -35,6 +36,15 @@ const PROVIDER_PRESETS = [
 		defaultModel: "haiku",
 		supportedProtocols: ["claude_cli"],
 		helperText: "Uses your local `claude` CLI subscription login (no API key needed). Models: haiku (fast), sonnet, opus.",
+	},
+	{
+		id: "agy_cli",
+		label: "Antigravity CLI (agy, No API Key)",
+		defaultApiBase: "",
+		defaultProtocol: "agy_cli",
+		defaultModel: "",
+		supportedProtocols: ["agy_cli"],
+		helperText: "Uses your local `agy` (Antigravity) CLI login (no API key needed). Leave Model blank for default, or enter any model from `agy models`.",
 	},
 	{
 		id: "gemini_cli",
@@ -104,6 +114,7 @@ const PROVIDER_PRESETS = [
 const PROTOCOL_LABELS = {
 	codex_cli: "Codex CLI (local binary, no API key)",
 	claude_cli: "Claude Code CLI (local binary, no API key)",
+	agy_cli: "Antigravity CLI (local agy binary, no API key)",
 	gemini_cli: "Gemini CLI (local binary, no API key)",
 	openai_chat_compat: "OpenAI Chat Completions (/chat/completions)",
 	responses_api: "OpenAI Responses API (/responses)",
@@ -252,6 +263,40 @@ function parseClaudeStreamJson(stdout) {
 		} catch {}
 	}
 	return { text: resultText || assistantText, isError, usage };
+}
+
+function parseAgyCliJson(stdout) {
+	const raw = String(stdout || "").trim();
+	if (!raw) return { text: "", isError: false, error: "", usage: null };
+	let obj = null;
+	try {
+		obj = JSON.parse(raw);
+	} catch {
+		const first = raw.indexOf("{");
+		const last = raw.lastIndexOf("}");
+		if (first >= 0 && last > first) {
+			try { obj = JSON.parse(raw.slice(first, last + 1)); } catch {}
+		}
+	}
+	if (!obj || typeof obj !== "object") return { text: raw, isError: false, error: "", usage: null };
+
+	const isError = String(obj.status || "").toUpperCase() === "ERROR";
+	const text = typeof obj.response === "string" ? obj.response : (typeof obj.text === "string" ? obj.text : "");
+	let usage = null;
+	const u = obj.usage;
+	if (u && typeof u === "object") {
+		const inp = numOrZero(u.input_tokens);
+		const out = numOrZero(u.output_tokens);
+		if (inp > 0 || out > 0) {
+			usage = normalizeInclusiveUsage({
+				inputTokens: inp,
+				cachedInputTokens: u.cache_read_tokens ?? u.cached_input_tokens,
+				outputTokens: out,
+				reasoningTokens: u.thinking_tokens ?? u.reasoning_output_tokens,
+			});
+		}
+	}
+	return { text, isError, error: String(obj.error || ""), usage };
 }
 
 function parseGeminiCliJson(stdout) {
@@ -495,6 +540,51 @@ async function callCliVisionModel(params) {
 		} finally {
 			for (const p of imgPaths) await runner.removeTempFile(p);
 			await runner.removeTempFile(outFile);
+		}
+	}
+
+	if (protocol === "agy_cli") {
+		const imgPaths = [];
+		try {
+			let fullPrompt = systemPrompt ? `${systemPrompt}\n\n${userPrompt}` : userPrompt;
+			const args = [
+				"--output-format", "json",
+				"--effort", "low",
+				"--disable-slash-commands",
+			];
+			let workdir;
+			if (parsedImgs.length) {
+				const refs = [];
+				for (let idx = 0; idx < parsedImgs.length; idx++) {
+					const parsedImg = parsedImgs[idx];
+					const ext = parsedImg.mimeType.includes("jpeg") ? ".jpg" : ".png";
+					const p = await runner.writeTempBinary(`agy-img-${idx + 1}`, ext, base64ToUint8Array(parsedImg.data));
+					imgPaths.push(p);
+					refs.push(`@${p}`);
+				}
+				workdir = runner.dirname(imgPaths[0]);
+				args.push("--add-dir", workdir);
+				fullPrompt = `${refs.join(" ")}\n\n${fullPrompt}`;
+			}
+			if (model) args.push("--model", model);
+			args.push("-p", fullPrompt);
+
+			const res = await runner.run({
+				binaryName: "agy",
+				binaryOverride,
+				args,
+				workdir,
+				timeoutMs,
+				signal,
+			});
+			const parsed = parseAgyCliJson(res.stdout);
+			if (parsed.isError || (res.exitCode !== 0 && !parsed.text.trim())) {
+				throw new Error(parsed.error || res.stderr?.trim() || res.stdout?.trim() || `agy exited with code ${res.exitCode}`);
+			}
+			const usage = parsed.usage || estimateFallbackUsage(systemPrompt, userPrompt, parsedImgs.length, parsed.text);
+			return { text: parsed.text, usage, raw: res };
+		} finally {
+			for (const p of imgPaths) await runner.removeTempFile(p);
 		}
 	}
 
@@ -1005,7 +1095,31 @@ function readLlmForZoteroConfigs(getPref) {
 		});
 	}
 
-	// 3. HTTP API-key / local models from modelProviderGroups
+	// 3. Keyless Antigravity CLI (`agy`) runtime
+	const agyEnabled = getPref("extensions.zotero.llmforzotero.enableAntigravityMode") === true
+		|| convSystem === "antigravity"
+		|| addedRuntimes.split(",").includes("antigravity");
+	if (agyEnabled) {
+		const model = String(
+			getPref("extensions.zotero.llmforzotero.antigravityRuntimeModel") ||
+			getPref("extensions.zotero.llmforzotero.antigravityReaderModelId") || ""
+		).trim();
+		const cliPath = String(getPref("extensions.zotero.llmforzotero.antigravityBinaryPath") || "").trim();
+		results.push({
+			entryId: "runtime:antigravity",
+			isActiveRuntime: convSystem === "antigravity",
+			isLastUsed: convSystem === "antigravity",
+			label: `Antigravity CLI (agy, no API key)${model ? ` — ${model}` : ""}`,
+			preset: "agy_cli",
+			protocol: "agy_cli",
+			apiBase: "",
+			apiKey: "",
+			model,
+			cliPath,
+		});
+	}
+
+	// 4. HTTP API-key / local models from modelProviderGroups
 	const lastUsedId = String(getPref("extensions.zotero.llmforzotero.lastUsedModelEntryId") || "").trim();
 	const httpStartCount = results.length;
 	try {
@@ -1133,6 +1247,7 @@ if (typeof module !== "undefined" && module.exports) {
 		base64ToUint8Array,
 		parseCodexJsonl,
 		parseClaudeStreamJson,
+		parseAgyCliJson,
 		parseGeminiCliJson,
 		extractHttpUsage,
 		emptyUsage,

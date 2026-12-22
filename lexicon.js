@@ -365,7 +365,10 @@ function speakExponent(baseRaw, exp) {
 	if (exp === "-1" || exp === "−1") {
 		return /^\d+$/.test(baseRaw) ? "to the minus one" : "inverse";
 	}
-	// Context exception from lecture-board: `\ell^2` -> "little ell two", not "to the two"
+	// Context exception from lecture-board: `\ell^2` -> "little ell two", not "to the two".
+	// Plain ASCII lowercase `l^2`/`l^p` in PDF text layers is often `\ell^2`, so send it to
+	// the Vision LLM rather than guessing "ell squared" locally.
+	if (baseRaw === "l") return null;
 	if (baseRaw === "ℓ") {
 		const atom = speakAtom(exp);
 		return atom || null;
