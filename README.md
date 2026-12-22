@@ -4,7 +4,7 @@ A Zotero plugin that makes **Read Aloud** and **[OpenReader](https://github.com/
 
 - Handles **display equations**, **inline math**, and **PDF tables**.
 - Works with **Zotero's built-in Read Aloud** and **OpenReader** (`zotero-tts`) without modifying your PDF files on disk.
-- Supports **keyless local CLIs** (Codex CLI, Claude Code CLI, Antigravity CLI `agy`, Gemini CLI, Ollama) and **API keys** (OpenAI, Anthropic, Gemini, OpenRouter, custom) — and automatically pulls your setup from **[LLM for Zotero](https://github.com/xujialiu/llm-for-zotero)** if you already use it.
+- Supports **keyless local CLIs** (Codex CLI, Claude Code CLI, Antigravity CLI `agy`, Gemini CLI, Ollama) and **API keys** (OpenAI, Anthropic, Gemini, OpenRouter, custom) — can **discover & import** backends from **[LLM for Zotero](https://github.com/xujialiu/llm-for-zotero)** while keeping its own independent model settings (so you can use a faster, cheaper model for formulas).
 - Designed to stay **fast and token-efficient**: simple inline math is spoken locally at 0 tokens, and everything else is cropped into tightly packed `1024×1024` batches and cached per PDF.
 
 ---
@@ -33,6 +33,7 @@ Click the **Σ🔊** button in the PDF reader toolbar to open the quick popover:
 - **Enhance Page N** — process only the current page.
 - **Pages N–M** — process the next 5 pages.
 - **Whole PDF** — batch-process and cache the entire paper in one go (safe to **Cancel** mid-run — every completed batch is kept in cache).
+- **Switch Model & Style right in the viewer** — pick a faster/cheaper model (e.g. `gpt-5.4-mini`, `haiku`, `gemini-4-hydrogen-low`, `gemini-2.5-flash`), switch between discovered backends, or enter a custom model ID without leaving the PDF or changing **LLM for Zotero**.
 - **Click any item** in the current-page preview list to edit its spoken wording and save your override straight into the cache.
 
 Prose keeps Zotero's word-by-word highlighting during Read Aloud, while enhanced formulas and tables highlight their exact bounding boxes on the page. When Read Aloud stops, the original document text is restored cleanly.
@@ -43,7 +44,7 @@ Prose keeps Zotero's word-by-word highlighting during Read Aloud, while enhanced
 
 Configure in **Zotero → Settings → TTS for Math**:
 
-- **Automatic sync with LLM for Zotero** — if you already have `llm-for-zotero` installed, TTS for Math automatically detects and uses your active backend (including keyless Codex CLI, Claude Code CLI, or Antigravity `agy`) with zero extra setup.
+- **Independent settings + LLM for Zotero discovery** — TTS for Math keeps its own independent provider & model settings so you can use a fast, inexpensive model here while keeping flagship models in `llm-for-zotero`. Any backends configured in `llm-for-zotero` are discovered automatically for one-click import in Settings or the viewer popover, without ever modifying `llm-for-zotero`.
 - **No API key required (uses your local CLI login or local server):**
   - **Codex CLI** (`codex exec`)
   - **Claude Code CLI** (`claude -p`)

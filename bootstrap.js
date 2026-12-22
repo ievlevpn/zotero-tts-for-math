@@ -27,7 +27,8 @@ const XHTML_NS = "http://www.w3.org/1999/xhtml";
 const PREF_PREFIX = "extensions.zotero.ttsForMath.";
 const PREF_DEFAULTS = {
 	enabled: true,
-	useLlmForZotero: true,
+	settingsInitialized: false,
+	useLlmForZotero: false,
 	llmForZoteroEntryId: "",
 	providerPreset: "codex_cli",
 	protocol: "codex_cli",
@@ -35,6 +36,8 @@ const PREF_DEFAULTS = {
 	apiKey: "",
 	model: "",
 	cliPath: "",
+	codexHome: "",
+	fetchedModelsJson: "{}",
 	stylePreset: "natural",
 	customPrompt: "",
 	extraInstructions: "",
@@ -89,40 +92,109 @@ function setPref(key, value) {
 	Zotero.Prefs.set(PREF_PREFIX + key, value, true);
 }
 
-function getConfig() {
-	const useLlmForZotero = getPref("useLlmForZotero") !== false;
-	const llmForZoteroEntryId = String(getPref("llmForZoteroEntryId") || "");
-
-	let providerPreset = String(getPref("providerPreset") || PREF_DEFAULTS.providerPreset);
-	let protocol = String(getPref("protocol") || PREF_DEFAULTS.protocol);
-	let apiBase = String(getPref("apiBase") || PREF_DEFAULTS.apiBase);
-	let apiKey = String(getPref("apiKey") || "");
-	let model = String(getPref("model") || PREF_DEFAULTS.model);
-	let cliPath = String(getPref("cliPath") || "");
-	let codexHome = "";
-	let providerSource = "custom";
-	let providerLabel = "";
-
-	if (useLlmForZotero && mods?.pickLlmForZoteroConfig) {
-		const pulled = mods.pickLlmForZoteroConfig((k) => Zotero.Prefs.get(k, true), llmForZoteroEntryId);
-		if (pulled) {
-			providerPreset = pulled.preset;
-			protocol = pulled.protocol;
-			apiBase = pulled.apiBase;
-			apiKey = pulled.apiKey;
-			model = pulled.model;
-			cliPath = pulled.cliPath || "";
-			codexHome = pulled.codexHome || "";
-			providerSource = "llm_for_zotero";
-			providerLabel = pulled.label;
-		}
+function getRawPref(key) {
+	try {
+		return Zotero.Prefs.get(PREF_PREFIX + key, true);
+	} catch {
+		return undefined;
 	}
+}
+
+// Seed TTS for Math's own independent provider settings ONCE from llm-for-zotero
+// (on fresh install, or migrating an earlier install that had live-sync enabled).
+// Never modifies llm-for-zotero prefs and never overwrites changes made here.
+function ensureIndependentSettingsSeeded() {
+	if (getRawPref("settingsInitialized") === true) return;
+	try {
+		const hadCustomPreset = getRawPref("providerPreset") !== undefined;
+		const hadLegacySync = getRawPref("useLlmForZotero") === true;
+		const shouldSeed = !hadCustomPreset || hadLegacySync;
+		if (shouldSeed && mods?.pickLlmForZoteroConfig) {
+			const preferredId = String(getRawPref("llmForZoteroEntryId") || "");
+			const discovered = mods.pickLlmForZoteroConfig((k) => Zotero.Prefs.get(k, true), preferredId);
+			if (discovered) {
+				setPref("providerPreset", discovered.preset);
+				setPref("protocol", discovered.protocol);
+				setPref("apiBase", discovered.apiBase || "");
+				setPref("apiKey", discovered.apiKey || "");
+				setPref("cliPath", discovered.cliPath || "");
+				setPref("codexHome", discovered.codexHome || "");
+				setPref("model", discovered.model || "");
+			}
+		}
+		if (hadLegacySync) setPref("useLlmForZotero", false);
+		setPref("settingsInitialized", true);
+	} catch {}
+}
+
+function applyProviderSettings(entry) {
+	if (!entry || typeof entry !== "object") return;
+	if (entry.preset !== undefined) setPref("providerPreset", String(entry.preset));
+	if (entry.protocol !== undefined) setPref("protocol", String(entry.protocol));
+	if (entry.apiBase !== undefined) setPref("apiBase", String(entry.apiBase || ""));
+	if (entry.apiKey !== undefined) setPref("apiKey", String(entry.apiKey || ""));
+	if (entry.cliPath !== undefined) setPref("cliPath", String(entry.cliPath || ""));
+	if (entry.codexHome !== undefined) setPref("codexHome", String(entry.codexHome || ""));
+	if (entry.model !== undefined) setPref("model", String(entry.model || ""));
+	setPref("useLlmForZotero", false);
+	setPref("settingsInitialized", true);
+}
+
+function fetchedModelsBucketKey(cfg) {
+	const base = mods?.normalizeApiBase ? mods.normalizeApiBase(cfg?.apiBase || "") : String(cfg?.apiBase || "");
+	return `${cfg?.protocol || ""}|${base}`;
+}
+
+function getFetchedModelsForConfig(cfg) {
+	try {
+		const map = JSON.parse(String(getPref("fetchedModelsJson") || "{}"));
+		const list = map[fetchedModelsBucketKey(cfg)];
+		return Array.isArray(list) ? list : [];
+	} catch {
+		return [];
+	}
+}
+
+function saveFetchedModelsForConfig(cfg, list) {
+	try {
+		let map = {};
+		try { map = JSON.parse(String(getPref("fetchedModelsJson") || "{}")); } catch {}
+		if (!map || typeof map !== "object") map = {};
+		map[fetchedModelsBucketKey(cfg)] = (list || []).slice(0, 80);
+		setPref("fetchedModelsJson", JSON.stringify(map));
+	} catch {}
+}
+
+async function fetchAvailableModels(cfgOverride = null) {
+	const cfg = cfgOverride || getConfig();
+	const list = await mods.fetchModelList({
+		protocol: cfg.protocol,
+		apiBase: cfg.apiBase,
+		apiKey: cfg.apiKey,
+		cliPath: cfg.cliPath,
+		cliRunner,
+	});
+	if (list.length) saveFetchedModelsForConfig(cfg, list);
+	return list;
+}
+
+function getConfig() {
+	ensureIndependentSettingsSeeded();
+
+	const providerPreset = String(getPref("providerPreset") || PREF_DEFAULTS.providerPreset);
+	const protocol = String(getPref("protocol") || PREF_DEFAULTS.protocol);
+	const apiBase = String(getPref("apiBase") || PREF_DEFAULTS.apiBase);
+	const apiKey = String(getPref("apiKey") || "");
+	const model = String(getPref("model") || PREF_DEFAULTS.model);
+	const cliPath = String(getPref("cliPath") || "");
+	const codexHome = String(getPref("codexHome") || "");
+	const presetObj = mods?.getPresetById ? mods.getPresetById(providerPreset) : null;
+	const shortBackend = presetObj ? presetObj.label.replace(/\s*\([^)]*\)/g, "") : protocol;
+	const providerLabel = model ? `${model} · ${shortBackend}` : `${shortBackend} (default)`;
 
 	return {
 		enabled: !!getPref("enabled"),
-		useLlmForZotero,
-		llmForZoteroEntryId,
-		providerSource,
+		providerSource: "independent",
 		providerLabel,
 		providerPreset,
 		protocol,
@@ -139,10 +211,10 @@ function getConfig() {
 		includeTables: getPref("includeTables") !== false,
 		useLocalLexicon: getPref("useLocalLexicon") !== false,
 		autoJit: getPref("autoJit") !== false,
-		batchSize: Math.max(4, Math.min(48, Number(getPref("batchSize")) || 20)),
-		concurrency: Math.max(1, Math.min(6, Number(getPref("concurrency")) || 3)),
-		prefetchPages: Math.max(0, Math.min(5, Number(getPref("prefetchPages")) ?? 2)),
-		cropScale: Math.max(1.25, Math.min(3.5, Number(getPref("cropScale")) || 2.0)),
+		batchSize: Math.max(4, Math.min(48, Number(getPref("batchSize")) || PREF_DEFAULTS.batchSize)),
+		concurrency: Math.max(1, Math.min(6, Number(getPref("concurrency")) || PREF_DEFAULTS.concurrency)),
+		prefetchPages: Math.max(0, Math.min(5, Number(getPref("prefetchPages")) ?? PREF_DEFAULTS.prefetchPages)),
+		cropScale: Math.max(1.25, Math.min(3.5, Number(getPref("cropScale")) || PREF_DEFAULTS.cropScale)),
 	};
 }
 
@@ -1459,6 +1531,198 @@ async function togglePopover(reader, doc, anchorBtn) {
 		style: { display: "flex", gap: "6px", marginBottom: "10px" },
 	}, [enhancePageBtn, enhanceNext5Btn, enhanceAllBtn, cancelBtn]);
 
+	// Model selector right inside the PDF viewer popover (independent of LLM for Zotero)
+	const modelBtnLabel = h(doc, "span", {
+		textContent: getConfig().providerLabel,
+		style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+	});
+	const modelBtn = h(doc, "button", {
+		type: "button",
+		style: {
+			width: "100%",
+			display: "flex",
+			alignItems: "center",
+			justifyContent: "space-between",
+			gap: "6px",
+			padding: "4px 8px",
+			fontSize: "12px",
+			textAlign: "left",
+			cursor: "pointer",
+		},
+	}, [modelBtnLabel, h(doc, "span", { textContent: "▾", style: { opacity: "0.7" } })]);
+
+	const modelMenu = h(doc, "div", {
+		style: {
+			display: "none",
+			position: "absolute",
+			top: "calc(100% + 2px)",
+			left: "0",
+			right: "0",
+			maxHeight: "260px",
+			overflowY: "auto",
+			zIndex: "100002",
+			background: "Field",
+			color: "FieldText",
+			border: "1px solid rgba(128, 128, 128, 0.4)",
+			borderRadius: "6px",
+			boxShadow: "0 6px 16px rgba(0, 0, 0, 0.22)",
+			padding: "3px",
+		},
+	});
+
+	// Inline custom-model input row (toggled when user clicks "Custom model…" in the popover)
+	const customModelInput = h(doc, "input", {
+		type: "text",
+		placeholder: "Enter model ID (blank = CLI default)",
+		style: { flex: "1", minWidth: "0", padding: "3px 6px", fontSize: "11.5px" },
+	});
+	const customModelSaveBtn = h(doc, "button", {
+		type: "button",
+		textContent: "Apply",
+		style: { padding: "3px 8px", fontSize: "11.5px", cursor: "pointer" },
+	});
+	const customModelRow = h(doc, "div", {
+		style: { display: "none", gap: "5px", marginBottom: "8px", alignItems: "center" },
+	}, [customModelInput, customModelSaveBtn]);
+
+	let onModelChanged = null;
+	const makeMenuHeader = (text) => h(doc, "div", {
+		textContent: text,
+		style: {
+			fontSize: "10px",
+			fontWeight: "700",
+			textTransform: "uppercase",
+			opacity: "0.6",
+			padding: "5px 8px 2px",
+			letterSpacing: "0.03em",
+		},
+	});
+	const makeMenuItem = (label, isCur, onClick) => h(doc, "button", {
+		type: "button",
+		textContent: (isCur ? "✓ " : "   ") + label,
+		style: {
+			display: "block",
+			width: "100%",
+			textAlign: "left",
+			border: "none",
+			borderRadius: "4px",
+			padding: "5px 8px",
+			fontSize: "11.5px",
+			cursor: "pointer",
+			background: isCur ? "rgba(59, 130, 246, 0.16)" : "transparent",
+			color: "inherit",
+			fontWeight: isCur ? "600" : "400",
+			overflow: "hidden",
+			textOverflow: "ellipsis",
+			whiteSpace: "nowrap",
+		},
+		onClick,
+	});
+
+	const renderModelMenu = () => {
+		const cfg = getConfig();
+		modelBtnLabel.textContent = cfg.providerLabel;
+		const llmConfigs = mods.readLlmForZoteroConfigs((k) => Zotero.Prefs.get(k, true));
+		const fetched = getFetchedModelsForConfig(cfg);
+		const { forCurrentBackend, otherBackends } = mods.buildModelChoices(cfg, llmConfigs, fetched);
+		const presetObj = mods.getPresetById(cfg.providerPreset);
+		const curBackendName = presetObj ? presetObj.label.replace(/\s*\([^)]*\)/g, "") : cfg.protocol;
+
+		modelMenu.replaceChildren();
+		modelMenu.append(makeMenuHeader(`Models (${curBackendName})`));
+		for (const choice of forCurrentBackend) {
+			const isCur = choice.id === cfg.model;
+			modelMenu.append(makeMenuItem(choice.label, isCur, (ev) => {
+				ev.stopPropagation();
+				setPref("model", choice.id);
+				setPref("settingsInitialized", true);
+				modelMenu.style.display = "none";
+				customModelRow.style.display = "none";
+				renderModelMenu();
+				if (onModelChanged) onModelChanged();
+			}));
+		}
+
+		// Quick-switch to other backends discovered in LLM for Zotero (copies independently!)
+		if (otherBackends.length) {
+			modelMenu.append(makeMenuHeader("Switch backend (discovered)"));
+			for (const entry of otherBackends) {
+				modelMenu.append(makeMenuItem(entry.label, false, (ev) => {
+					ev.stopPropagation();
+					applyProviderSettings(entry);
+					modelMenu.style.display = "none";
+					customModelRow.style.display = "none";
+					renderModelMenu();
+					if (onModelChanged) onModelChanged();
+				}));
+			}
+		}
+
+		// Utility actions: Fetch live models (HTTP or agy) + Custom model ID
+		modelMenu.append(makeMenuHeader("More"));
+		if (!mods.isCliProtocol(cfg.protocol) || cfg.protocol === "agy_cli") {
+			modelMenu.append(makeMenuItem("Fetch live model list…", false, async (ev) => {
+				ev.stopPropagation();
+				modelBtnLabel.textContent = "Fetching models…";
+				modelMenu.style.display = "none";
+				try {
+					await fetchAvailableModels(cfg);
+				} catch (e) {
+					errorEl.textContent = `Could not fetch models: ${e?.message || e}`;
+					errorEl.style.display = "block";
+				}
+				renderModelMenu();
+			}));
+		}
+		modelMenu.append(makeMenuItem("Enter custom model ID…", false, (ev) => {
+			ev.stopPropagation();
+			modelMenu.style.display = "none";
+			customModelInput.value = getConfig().model;
+			customModelRow.style.display = "flex";
+			customModelInput.focus();
+		}));
+	};
+	renderModelMenu();
+
+	const saveCustomModel = () => {
+		setPref("model", customModelInput.value.trim());
+		setPref("settingsInitialized", true);
+		customModelRow.style.display = "none";
+		renderModelMenu();
+		if (onModelChanged) onModelChanged();
+	};
+	customModelSaveBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		saveCustomModel();
+	});
+	customModelInput.addEventListener("keydown", (ev) => {
+		if (ev.key === "Enter") {
+			ev.preventDefault();
+			saveCustomModel();
+		} else if (ev.key === "Escape") {
+			customModelRow.style.display = "none";
+		}
+	});
+
+	modelBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		styleMenu.style.display = "none";
+		if (modelMenu.style.display === "none") {
+			renderModelMenu();
+			modelMenu.style.display = "block";
+		} else {
+			modelMenu.style.display = "none";
+		}
+	});
+
+	const modelWrap = h(doc, "div", { style: { position: "relative", flex: "1", minWidth: "0" } }, [modelBtn, modelMenu]);
+	const modelRow = h(doc, "div", {
+		style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "6px" },
+	}, [
+		h(doc, "span", { textContent: "Model:", style: { fontWeight: "500", minWidth: "40px" } }),
+		modelWrap,
+	]);
+
 	// Style selector (custom HTML menu — avoids Gecko's non-interactive <select> popup in chrome documents)
 	let selectedStyleId = getConfig().stylePreset;
 	const styleBtnLabel = h(doc, "span", {
@@ -1534,17 +1798,19 @@ async function togglePopover(reader, doc, anchorBtn) {
 
 	styleBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
+		modelMenu.style.display = "none";
 		styleMenu.style.display = styleMenu.style.display === "none" ? "block" : "none";
 	});
 	panel.addEventListener("click", () => {
 		if (styleMenu.style.display !== "none") styleMenu.style.display = "none";
+		if (modelMenu.style.display !== "none") modelMenu.style.display = "none";
 	});
 
 	const styleWrap = h(doc, "div", { style: { position: "relative", flex: "1", minWidth: "0" } }, [styleBtn, styleMenu]);
 	const styleRow = h(doc, "div", {
 		style: { display: "flex", alignItems: "center", gap: "8px", marginBottom: "8px" },
 	}, [
-		h(doc, "span", { textContent: "Style:", style: { fontWeight: "500" } }),
+		h(doc, "span", { textContent: "Style:", style: { fontWeight: "500", minWidth: "40px" } }),
 		styleWrap,
 	]);
 
@@ -1604,7 +1870,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		style: { display: "flex", flexDirection: "column", gap: "6px", maxHeight: "230px", overflowY: "auto" },
 	});
 
-	panel.append(titleRow, summaryEl, tokenStatsEl, togglesWrap, modeHintEl, progressWrap, errorEl, btnRow, styleRow, previewHeader, previewList);
+	panel.append(titleRow, summaryEl, tokenStatsEl, togglesWrap, modeHintEl, progressWrap, errorEl, btnRow, modelRow, customModelRow, styleRow, previewHeader, previewList);
 	(doc.body || doc.documentElement).append(panel);
 
 	const onOutsideClick = (ev) => {
@@ -1664,13 +1930,12 @@ async function togglePopover(reader, doc, anchorBtn) {
 			enhanceNext5Btn.textContent = `Pages ${curPage + 1}–${end5}`;
 			enhanceAllBtn.title = `Batch-process all ${itemDesc} across ${mathPages.size} pages`;
 			const displayModel = cfg.providerLabel || cfg.model || cfg.protocol;
-			const modelNote = cfg.providerSource === "llm_for_zotero"
-				? `AI: ${displayModel} (from LLM for Zotero)`
-				: isProviderConfigured(cfg)
-					? `AI: ${displayModel}`
-					: "AI model not configured — open Settings…";
+			const modelNote = isProviderConfigured(cfg)
+				? `AI: ${displayModel}`
+				: "AI model not configured — pick a model below or open Settings…";
 			summaryEl.textContent = `${itemDesc} across ${mathPages.size} page${mathPages.size === 1 ? "" : "s"} · ${cachedCount} cached (${style.label})\n${modelNote}`;
 			summaryEl.style.whiteSpace = "pre-line";
+			renderModelMenu();
 
 			if (docUsage.calls > 0) {
 				tokenStatsEl.textContent = `Tokens (this PDF): ${mods.formatUsageSummary(docUsage, cachedCount)}`;
@@ -1912,6 +2177,10 @@ async function togglePopover(reader, doc, anchorBtn) {
 	// If a job is already running when the popover is reopened, reconnect to it
 	const runningJob = activeJobs.get(reader);
 	if (runningJob) attachToRunningJob(runningJob);
+	onModelChanged = async () => {
+		errorEl.style.display = "none";
+		await refreshView();
+	};
 	onStyleSelected = async (styleId) => {
 		setPref("stylePreset", styleId);
 		await updateToolbarBadge(reader);
@@ -2069,6 +2338,9 @@ async function startup({ id, version, rootURI }) {
 		});
 	}
 
+	// Seed independent settings once from llm-for-zotero if fresh/migrating
+	ensureIndependentSettingsSeeded();
+
 	// Expose clean API for prefs.js and diagnostics
 	Zotero.TTSForMath = {
 		version,
@@ -2078,6 +2350,9 @@ async function startup({ id, version, rootURI }) {
 		cache: mods,
 		getConfig,
 		setPref,
+		applyProviderSettings,
+		getFetchedModelsForConfig,
+		fetchAvailableModels,
 		testConnection,
 		clearAllCache: () => cacheStore.clearAll(),
 		getCacheStats: () => cacheStore.stats(),

@@ -5,15 +5,12 @@
 		<html:p class="tfm-hint">Works without an API key via Codex CLI, Claude Code CLI, Antigravity CLI (agy), Gemini CLI, or Ollama — or with any OpenAI / Anthropic / Gemini API key. Formulas and tables are cropped into labeled batches so only needed regions (never full pages) are sent.</html:p>
 
 		<html:div id="tfm-import-row" class="tfm-row tfm-import-box" style="display: none;">
-			<html:label class="tfm-check">
-				<html:input id="tfm-use-llmforzotero" type="checkbox"/>
-				Use setup directly from LLM for Zotero (supports Codex / Claude / Antigravity CLI without API key)
-			</html:label>
-			<html:div id="tfm-llmforzotero-picker-wrap" class="tfm-inline" style="margin-top: 6px;">
+			<html:label for="tfm-import-select">Discovered from LLM for Zotero (optional import)</html:label>
+			<html:div id="tfm-llmforzotero-picker-wrap" class="tfm-inline" style="margin-top: 4px;">
 				<menulist id="tfm-import-select" native="true"><menupopup/></menulist>
-				<html:button id="tfm-import-btn" type="button" class="tfm-small-btn">Copy to custom</html:button>
+				<html:button id="tfm-import-btn" type="button" class="tfm-small-btn">Import</html:button>
 			</html:div>
-			<html:p id="tfm-llmforzotero-hint" class="tfm-hint" style="margin: 4px 0 0;"></html:p>
+			<html:p id="tfm-llmforzotero-hint" class="tfm-hint" style="margin: 4px 0 0;">Copies backend &amp; credentials into TTS for Math's own independent settings below. Never changes LLM for Zotero — pick any faster/cheaper model freely.</html:p>
 		</html:div>
 
 		<html:div id="tfm-custom-provider-grid" class="tfm-grid">
@@ -42,8 +39,8 @@
 			</html:div>
 		</html:div>
 
-		<html:div id="tfm-models-picker-row" class="tfm-inline tfm-subrow" style="display: none;">
-			<html:label for="tfm-models-picker">Available models:</html:label>
+		<html:div id="tfm-models-picker-row" class="tfm-inline tfm-subrow">
+			<html:label for="tfm-models-picker">Quick pick:</html:label>
 			<menulist id="tfm-models-picker" native="true"><menupopup/></menulist>
 		</html:div>
 

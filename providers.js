@@ -122,6 +122,147 @@ const PROTOCOL_LABELS = {
 	gemini_native: "Gemini Native (:generateContent)",
 };
 
+// Curated fast/cheap -> strong model suggestions per preset (ordered cheapest/fastest first
+// so users don't burn flagship models on simple formula transcription).
+const RECOMMENDED_MODELS = {
+	codex_cli: [
+		{ id: "gpt-5.4-mini", label: "gpt-5.4-mini (fast, recommended)" },
+		{ id: "gpt-5.3-codex", label: "gpt-5.3-codex" },
+		{ id: "gpt-5.4", label: "gpt-5.4" },
+		{ id: "", label: "CLI default" },
+	],
+	claude_cli: [
+		{ id: "haiku", label: "haiku (fast, recommended)" },
+		{ id: "sonnet", label: "sonnet" },
+		{ id: "opus", label: "opus" },
+	],
+	agy_cli: [
+		{ id: "gemini-4-hydrogen-low", label: "Gemini Hydrogen Low (fast, cheap)" },
+		{ id: "gemini-4-carbon-low", label: "Gemini Carbon Low (fast)" },
+		{ id: "gemini-4-neon-low", label: "Gemini Neon Low" },
+		{ id: "claude-sonnet-5-5-low", label: "Claude Sonnet 5.5 Low" },
+		{ id: "", label: "CLI default" },
+	],
+	gemini_cli: [
+		{ id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite (fastest, cheapest)" },
+		{ id: "gemini-2.5-flash", label: "gemini-2.5-flash (recommended)" },
+		{ id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
+		{ id: "", label: "CLI default" },
+	],
+	openai: [
+		{ id: "gpt-4.1-nano", label: "gpt-4.1-nano (cheapest)" },
+		{ id: "gpt-4.1-mini", label: "gpt-4.1-mini (fast, recommended)" },
+		{ id: "gpt-5-mini", label: "gpt-5-mini" },
+		{ id: "gpt-4o-mini", label: "gpt-4o-mini" },
+		{ id: "gpt-4.1", label: "gpt-4.1" },
+	],
+	anthropic: [
+		{ id: "claude-haiku-4-5-20251001", label: "Claude Haiku 4.5 (fast, recommended)" },
+		{ id: "claude-sonnet-4-5-20250929", label: "Claude Sonnet 4.5" },
+	],
+	gemini: [
+		{ id: "gemini-2.5-flash-lite", label: "gemini-2.5-flash-lite (cheapest)" },
+		{ id: "gemini-2.5-flash", label: "gemini-2.5-flash (fast, recommended)" },
+		{ id: "gemini-2.5-pro", label: "gemini-2.5-pro" },
+	],
+	openrouter: [
+		{ id: "google/gemini-2.5-flash-lite", label: "google/gemini-2.5-flash-lite (cheapest)" },
+		{ id: "google/gemini-2.5-flash", label: "google/gemini-2.5-flash (recommended)" },
+		{ id: "openai/gpt-4.1-mini", label: "openai/gpt-4.1-mini" },
+		{ id: "anthropic/claude-haiku-4.5", label: "anthropic/claude-haiku-4.5" },
+	],
+	ollama: [
+		{ id: "qwen2.5vl:7b", label: "qwen2.5vl:7b (local, recommended)" },
+		{ id: "gemma3:12b", label: "gemma3:12b (local)" },
+		{ id: "llama3.2-vision", label: "llama3.2-vision (local)" },
+	],
+	custom: [],
+};
+
+function getRecommendedModels(presetId, protocol) {
+	if (RECOMMENDED_MODELS[presetId]?.length) return RECOMMENDED_MODELS[presetId];
+	if (RECOMMENDED_MODELS[protocol]?.length) return RECOMMENDED_MODELS[protocol];
+	return [];
+}
+
+function parseAgyModelsOutput(stdout) {
+	const out = [];
+	const seen = new Set();
+	for (const line of String(stdout || "").split(/\r?\n/)) {
+		const m = line.trim().match(/^([a-z0-9][a-z0-9._:/-]{1,80})\t+(.+)$/i);
+		if (!m) continue;
+		const id = m[1].trim();
+		const label = m[2].trim();
+		if (seen.has(id)) continue;
+		seen.add(id);
+		out.push({ id, label: `${label} (${id})` });
+	}
+	// Put faster/cheaper `-low` models first for formula transcription
+	out.sort((a, b) => {
+		const aLow = /-low$/i.test(a.id) ? 0 : 1;
+		const bLow = /-low$/i.test(b.id) ? 0 : 1;
+		return aLow - bLow;
+	});
+	return out;
+}
+
+// Build combined model choices for Settings & the PDF viewer popover:
+//  - `forCurrentBackend`: curated fast/cheap models + fetched models + matching llm-for-zotero models
+//  - `otherBackends`: other backends discovered in llm-for-zotero (1-click copy into independent settings)
+function buildModelChoices(cfg, llmConfigs = [], fetchedModels = []) {
+	const curPreset = cfg?.providerPreset || "";
+	const curProtocol = cfg?.protocol || "";
+	const curBase = normalizeApiBase(cfg?.apiBase || "");
+	const curModel = String(cfg?.model || "").trim();
+
+	const forCurrentBackend = [];
+	const seenIds = new Set();
+	const addChoice = (id, label) => {
+		const cleanId = String(id ?? "").trim();
+		if (seenIds.has(cleanId)) return;
+		seenIds.add(cleanId);
+		forCurrentBackend.push({ id: cleanId, label: label || (cleanId || "CLI default") });
+	};
+
+	// Always keep the user's currently configured model visible at top if custom
+	if (curModel) {
+		const recMatch = getRecommendedModels(curPreset, curProtocol).find((r) => r.id === curModel);
+		if (!recMatch) {
+			const fetchedMatch = fetchedModels.find((m) => (typeof m === "string" ? m : m.id) === curModel);
+			const lbl = fetchedMatch && typeof fetchedMatch === "object" ? fetchedMatch.label : curModel;
+			addChoice(curModel, lbl);
+		}
+	}
+
+	for (const r of getRecommendedModels(curPreset, curProtocol)) {
+		addChoice(r.id, r.label);
+	}
+
+	for (const m of fetchedModels || []) {
+		if (typeof m === "string") addChoice(m, m);
+		else if (m && typeof m.id === "string") addChoice(m.id, m.label || m.id);
+	}
+
+	const otherBackends = [];
+	const seenBackendKeys = new Set();
+	for (const item of llmConfigs || []) {
+		const sameBackend = item.protocol === curProtocol
+			&& (isCliProtocol(curProtocol) || normalizeApiBase(item.apiBase) === curBase);
+		if (sameBackend && item.model) {
+			addChoice(item.model, `${item.model} (from LLM for Zotero)`);
+		}
+		if (!sameBackend) {
+			const bKey = `${item.protocol}|${normalizeApiBase(item.apiBase)}|${item.model}`;
+			if (!seenBackendKeys.has(bKey)) {
+				seenBackendKeys.add(bKey);
+				otherBackends.push(item);
+			}
+		}
+	}
+
+	return { forCurrentBackend, otherBackends };
+}
+
 function isCliProtocol(protocol) {
 	return CLI_PROTOCOLS.has(protocol);
 }
@@ -961,7 +1102,23 @@ async function callVisionModel(params) {
 	throw lastErr || new Error("AI request failed");
 }
 
-async function fetchModelList({ protocol, apiBase, apiKey, fetchFn, timeoutMs = 15000 }) {
+async function fetchModelList({ protocol, apiBase, apiKey, cliPath, cliRunner, fetchFn, timeoutMs = 15000 }) {
+	if (protocol === "agy_cli") {
+		if (!cliRunner || typeof cliRunner.run !== "function") {
+			throw new Error("CLI runner unavailable.");
+		}
+		const res = await cliRunner.run({
+			binaryName: "agy",
+			binaryOverride: String(cliPath || "").trim(),
+			args: ["models"],
+			timeoutMs,
+		});
+		const parsed = parseAgyModelsOutput(res.stdout);
+		if (!parsed.length && res.exitCode !== 0) {
+			throw new Error(res.stderr?.trim() || res.stdout?.trim() || `agy models exited with code ${res.exitCode}`);
+		}
+		return parsed;
+	}
 	if (isCliProtocol(protocol)) return [];
 	const fn = fetchFn || (typeof fetch === "function" ? fetch : null);
 	if (!fn) throw new Error("fetch is not available");
@@ -1241,6 +1398,10 @@ if (typeof module !== "undefined" && module.exports) {
 		isCliProtocol,
 		PROVIDER_PRESETS,
 		PROTOCOL_LABELS,
+		RECOMMENDED_MODELS,
+		getRecommendedModels,
+		parseAgyModelsOutput,
+		buildModelChoices,
 		getPresetById,
 		normalizeApiBase,
 		parseDataUrl,

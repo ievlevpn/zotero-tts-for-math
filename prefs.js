@@ -57,11 +57,10 @@
 	function init() {
 		const api = Zotero.TTSForMath;
 		if (!api) return;
-		const { providers, styles, cache, getConfig, setPref, testConnection, clearAllCache, getCacheStats } = api;
+		const { providers, styles, cache, getConfig, setPref, applyProviderSettings, getFetchedModelsForConfig, fetchAvailableModels, testConnection, clearAllCache, getCacheStats } = api;
 		const el = (id) => document.getElementById(id);
 
 		const importRow = el("tfm-import-row");
-		const useLlmCb = el("tfm-use-llmforzotero");
 		const importSel = el("tfm-import-select");
 		const importCopyBtn = el("tfm-import-btn");
 		const llmHintEl = el("tfm-llmforzotero-hint");
@@ -117,27 +116,20 @@
 			const hasLlm = llmConfigs.length > 0;
 			importRow.style.display = hasLlm ? "" : "none";
 
-			const usingLlm = hasLlm && cfg.useLlmForZotero;
-			useLlmCb.checked = usingLlm;
-
 			if (hasLlm) {
-				const activeDefault = llmConfigs.find((c) => c.isActiveRuntime) || llmConfigs.find((c) => c.isLastUsed) || llmConfigs[0];
+				const defaultChoice = llmConfigs.find((c) => c.isActiveRuntime) || llmConfigs.find((c) => c.isLastUsed) || llmConfigs[0];
+				const prevVal = importSel.value || defaultChoice.entryId;
 				setMenuOptions(
 					importSel,
-					[
-						{ value: "", label: `Follow active setup (${activeDefault.label})` },
-						...llmConfigs.map((item) => ({ value: item.entryId, label: item.label })),
-					],
-					cfg.llmForZoteroEntryId || ""
+					llmConfigs.map((item) => ({ value: item.entryId, label: item.label })),
+					llmConfigs.some((i) => i.entryId === prevVal) ? prevVal : defaultChoice.entryId
 				);
-				importSel.disabled = !usingLlm;
-				llmHintEl.textContent = usingLlm
-					? `Active: ${cfg.providerLabel || activeDefault.label}. Uncheck above to configure a standalone provider.`
-					: "Unchecked: using your standalone provider settings below.";
+				llmHintEl.textContent = "Imports backend & credentials into TTS for Math's own independent settings below. Never modifies LLM for Zotero — change Model to a faster/cheaper one freely.";
 			}
 
 			const preset = providers.getPresetById(cfg.providerPreset);
 			const isCli = providers.isCliProtocol(cfg.protocol);
+			const canFetch = !isCli || cfg.protocol === "agy_cli";
 			setMenuValue(presetSel, preset.id);
 			setMenuValue(protocolSel, cfg.protocol);
 			apiBaseIn.value = cfg.apiBase;
@@ -153,14 +145,27 @@
 			apiKeyWrap.style.display = isCli ? "none" : "";
 			cliPathLabel.style.display = isCli ? "" : "none";
 			cliPathIn.style.display = isCli ? "" : "none";
-			fetchBtn.style.display = isCli ? "none" : "";
+			fetchBtn.style.display = canFetch ? "" : "none";
 
-			// Dim & disable standalone inputs while live-synced to llm-for-zotero
-			customGrid.style.opacity = usingLlm ? "0.6" : "1";
-			for (const ctrl of [presetSel, protocolSel, apiBaseIn, apiKeyIn, cliPathIn, modelIn, fetchBtn]) {
-				ctrl.disabled = usingLlm;
+			// Always unlocked & independent!
+			customGrid.style.opacity = "1";
+
+			// Populate quick-pick suggested / fetched models for the current backend
+			const fetched = getFetchedModelsForConfig ? getFetchedModelsForConfig(cfg) : [];
+			const { forCurrentBackend } = providers.buildModelChoices(cfg, llmConfigs, fetched);
+			if (forCurrentBackend.length) {
+				setMenuOptions(
+					modelsPicker,
+					[
+						{ value: "__pick__", label: "Choose a fast / available model…" },
+						...forCurrentBackend.map((m) => ({ value: m.id, label: m.label })),
+					],
+					forCurrentBackend.some((m) => m.id === cfg.model) ? cfg.model : "__pick__"
+				);
+				modelsPickerRow.style.display = "";
+			} else {
+				modelsPickerRow.style.display = "none";
 			}
-			if (usingLlm || isCli) modelsPickerRow.style.display = "none";
 		}
 
 		function syncStyleUI(cfg) {
@@ -193,47 +198,36 @@
 
 		loadAll();
 
-		// LLM for Zotero live-pull & copy-to-custom controls
-		useLlmCb.addEventListener("change", () => {
-			setPref("useLlmForZotero", useLlmCb.checked);
-			loadAll();
-		});
-		importSel.addEventListener("command", () => {
-			setPref("llmForZoteroEntryId", importSel.value);
-			loadAll();
-		});
+		// One-shot discovery import from LLM for Zotero (keeps TTS for Math independent)
 		importCopyBtn.addEventListener("click", () => {
 			const chosen = providers.pickLlmForZoteroConfig((k) => Zotero.Prefs.get(k, true), importSel.value);
 			if (!chosen) return;
-			setPref("useLlmForZotero", false);
-			setPref("providerPreset", chosen.preset);
-			setPref("protocol", chosen.protocol);
-			setPref("apiBase", chosen.apiBase);
-			setPref("apiKey", chosen.apiKey);
-			setPref("cliPath", chosen.cliPath || "");
-			setPref("model", chosen.model || "");
+			applyProviderSettings(chosen);
 			loadAll();
 			testStatus.className = "tfm-status ok";
-			testStatus.textContent = `Copied ${chosen.label} into standalone settings.`;
+			testStatus.textContent = `Imported ${chosen.label}. You can now pick any faster/cheaper model independently.`;
 		});
 
 		// Provider listeners (XUL <menulist> fires "command" on selection)
 		presetSel.addEventListener("command", () => {
 			const preset = providers.getPresetById(presetSel.value);
-			setPref("providerPreset", preset.id);
-			setPref("protocol", preset.defaultProtocol);
-			setPref("apiBase", preset.defaultApiBase);
-			setPref("model", preset.defaultModel);
+			applyProviderSettings({
+				preset: preset.id,
+				protocol: preset.defaultProtocol,
+				apiBase: preset.defaultApiBase,
+				model: preset.defaultModel,
+			});
 			loadAll();
 		});
 		protocolSel.addEventListener("command", () => {
 			setPref("protocol", protocolSel.value);
+			setPref("settingsInitialized", true);
 			loadAll();
 		});
-		apiBaseIn.addEventListener("change", () => setPref("apiBase", apiBaseIn.value.trim()));
-		apiKeyIn.addEventListener("change", () => setPref("apiKey", apiKeyIn.value.trim()));
-		cliPathIn.addEventListener("change", () => setPref("cliPath", cliPathIn.value.trim()));
-		modelIn.addEventListener("change", () => setPref("model", modelIn.value.trim()));
+		apiBaseIn.addEventListener("change", () => { setPref("apiBase", apiBaseIn.value.trim()); setPref("settingsInitialized", true); });
+		apiKeyIn.addEventListener("change", () => { setPref("apiKey", apiKeyIn.value.trim()); setPref("settingsInitialized", true); });
+		cliPathIn.addEventListener("change", () => { setPref("cliPath", cliPathIn.value.trim()); setPref("settingsInitialized", true); });
+		modelIn.addEventListener("change", () => { setPref("model", modelIn.value.trim()); setPref("settingsInitialized", true); syncProviderUI(getConfig()); });
 
 		apiKeyToggle.addEventListener("click", () => {
 			const hidden = apiKeyIn.type === "password";
@@ -247,27 +241,15 @@
 			testStatus.className = "tfm-status";
 			testStatus.textContent = "Fetching models…";
 			try {
-				const list = await providers.fetchModelList({
-					protocol: cfg.protocol,
-					apiBase: cfg.apiBase,
-					apiKey: cfg.apiKey,
-				});
+				const list = await fetchAvailableModels(cfg);
 				if (!list.length) {
 					testStatus.className = "tfm-status err";
-					testStatus.textContent = "Endpoint returned no models.";
+					testStatus.textContent = "No models returned.";
 					return;
 				}
-				setMenuOptions(
-					modelsPicker,
-					[
-						{ value: "", label: `Select a model (${list.length} found)…` },
-						...list.map((id) => ({ value: id, label: id })),
-					],
-					""
-				);
-				modelsPickerRow.style.display = "";
+				syncProviderUI(getConfig());
 				testStatus.className = "tfm-status ok";
-				testStatus.textContent = `Loaded ${list.length} models.`;
+				testStatus.textContent = `Loaded ${list.length} models into Quick pick below.`;
 			} catch (e) {
 				testStatus.className = "tfm-status err";
 				testStatus.textContent = String(e?.message || e);
@@ -277,9 +259,10 @@
 		});
 
 		modelsPicker.addEventListener("command", () => {
-			if (!modelsPicker.value) return;
+			if (modelsPicker.value === "__pick__") return;
 			modelIn.value = modelsPicker.value;
 			setPref("model", modelsPicker.value);
+			setPref("settingsInitialized", true);
 		});
 
 		testBtn.addEventListener("click", async () => {

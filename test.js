@@ -987,6 +987,42 @@ test("replaceInlineInSegmentText replaces short variables safely without corrupt
 	assert.equal(out2, "Next, we examine ex in detail.");
 });
 
+test("parseAgyModelsOutput sorts fast -low models first and buildModelChoices separates current vs discovered backends", async () => {
+	const sampleOut = [
+		"Fetching available models...",
+		"gemini-4-neon-high\tGemini Neon (High)",
+		"gemini-4-hydrogen-low\tGemini Hydrogen (Low)",
+		"claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
+		"gemini-4-carbon-low\tGemini Carbon (Low)",
+	].join("\n");
+	const parsed = providers.parseAgyModelsOutput(sampleOut);
+	assert.equal(parsed.length, 4);
+	assert.ok(parsed[0].id.endsWith("-low"), "cheaper -low models should sort first");
+	assert.ok(parsed[1].id.endsWith("-low"));
+
+	// fetchModelList supports agy_cli via cliRunner
+	const fetched = await providers.fetchModelList({
+		protocol: "agy_cli",
+		cliRunner: { run: async () => ({ stdout: sampleOut, stderr: "", exitCode: 0 }) },
+	});
+	assert.equal(fetched.length, 4);
+
+	// buildModelChoices keeps current backend models + offers other discovered backends separately
+	const llmConfigs = [
+		{ entryId: "runtime:codex", preset: "codex_cli", protocol: "codex_cli", apiBase: "", model: "gpt-6.3-astra", label: "Codex CLI — gpt-6.3-astra" },
+		{ entryId: "runtime:antigravity", preset: "agy_cli", protocol: "agy_cli", apiBase: "", model: "gemini-4-neon-high", label: "Antigravity CLI — gemini-4-neon-high" },
+	];
+	const choices = providers.buildModelChoices(
+		{ providerPreset: "codex_cli", protocol: "codex_cli", apiBase: "", model: "gpt-5.4-mini" },
+		llmConfigs,
+		[]
+	);
+	assert.ok(choices.forCurrentBackend.some((m) => m.id === "gpt-5.4-mini"));
+	assert.ok(choices.forCurrentBackend.some((m) => m.id === "gpt-6.3-astra"));
+	assert.equal(choices.otherBackends.length, 1);
+	assert.equal(choices.otherBackends[0].protocol, "agy_cli");
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {
