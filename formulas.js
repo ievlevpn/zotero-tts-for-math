@@ -60,6 +60,7 @@ function isMathUnicodeCode(cp) {
 		|| cp === 0x2308 || cp === 0x2309 || cp === 0x230a || cp === 0x230b // ⌈ ⌉ ⌊ ⌋
 		|| cp === 0x27e8 || cp === 0x27e9 || cp === 0x27ea || cp === 0x27eb // ⟨ ⟩ ⟪ ⟫
 		|| cp === 0x2026 || cp === 0x22ef || cp === 0x22ee || cp === 0x22f1 // … ⋯ ⋮ ⋱
+		|| cp === 0x0127                                                       // ħ (reduced Planck constant)
 		|| cp === 0x00b7 || cp === 0x22c5 || cp === 0x2212;                 // · ⋅ −
 }
 
@@ -553,7 +554,9 @@ function detectInlineFormulasInBlock(block, blockRef, options = {}) {
 			}
 		}
 
-		// Group consecutive characters of compatible category
+		// Group consecutive characters of compatible category (keeping accented
+		// Latin letters and combining/LaTeX diacritics inside one word token so
+		// names like `Hölder` / `H¨older` are never split into `H` + `ö` + `lder`).
 		let j = i + 1;
 		const cat0 = charCategory(ch0.c);
 		while (j < text.length && !flat.chars[j].ws) {
@@ -564,6 +567,16 @@ function detectInlineFormulasInBlock(block, blockRef, options = {}) {
 			const sameItalic = !!ch.style.italic === !!ch0.style.italic;
 			const cat = charCategory(ch.c);
 			if (cat === cat0 && (cat === "letter" || cat === "digit") && sameSubSup && sameItalic) {
+				j++;
+			} else if (
+				cat0 === "letter"
+				&& sameSubSup
+				&& sameItalic
+				&& (
+					COMBINING_DIACRITIC_RE.test(ch.c)
+					|| (SPACING_DIACRITIC_RE.test(ch.c) && j + 1 < text.length && charCategory(text[j + 1]) === "letter")
+				)
+			) {
 				j++;
 			} else {
 				break;
@@ -831,8 +844,17 @@ function buildStyledSpanText(flat, start, end) {
 	return { text: out.trim(), hasBold };
 }
 
+const LATIN_LETTER_RE = /\p{Script=Latin}/u;
+// Combining diacritics (`o\u0308`) and LaTeX spacing diacritics (`¨`, `´`, `` ` ``, `ˆ`, `˜`, `¯`)
+// that appear inside accented European math names (`Hölder`, `H¨older`, `Fréchet`, `Poincaré`).
+const COMBINING_DIACRITIC_RE = /[\u0300-\u036f]/;
+const SPACING_DIACRITIC_RE = /[¨´`ˆ˜¯ˇ˘˙˚˛˝]/;
+const LATIN_WORD_PREFIX_RE = /^(?:\p{Script=Latin}(?:[\u0300-\u036f]|(?=[¨´`ˆ˜¯ˇ˘˙˚˛˝]\p{Script=Latin})[¨´`ˆ˜¯ˇ˘˙˚˛˝])*){2,}/u;
+const COMPOUND_KERNING_AFTER_RE = /^(\s+)([-–−])(?=(?:\p{Script=Latin}[\u0300-\u036f¨´`ˆ˜¯ˇ˘˙˚˛˝]*){2,})/u;
+const COMPOUND_MINUS_AFTER_RE = /^−(?=(?:\p{Script=Latin}[\u0300-\u036f¨´`ˆ˜¯ˇ˘˙˚˛˝]*){2,})/u;
+
 function charCategory(c) {
-	if (/[A-Za-z]/.test(c)) return "letter";
+	if (c !== "ħ" && LATIN_LETTER_RE.test(c)) return "letter";
 	if (/[0-9]/.test(c)) return "digit";
 	return "other";
 }
@@ -866,12 +888,12 @@ function classifyToken(tokText, start, end, flat, mostlyItalic, anyRef) {
 	}
 
 	// Unicode minus `−` (U+2212) directly attached to a following prose word
-	// (e.g. `θ−differentiable`) acts as a compound hyphen, not a math operator.
+	// (e.g. `θ−differentiable`, `β−Hölder`) acts as a compound hyphen, not a math operator.
 	if (tokText === "−") {
-		const afterWord = flat.text.slice(end).match(/^([A-Za-z]{2,})/);
+		const afterWord = flat.text.slice(end).match(LATIN_WORD_PREFIX_RE);
 		if (afterWord) {
-			const w = afterWord[1].toLowerCase();
-			if (!MATH_WORDS.has(w) && (afterWord[1].length >= 3 || SHORT_PROSE_WORDS.has(w))) {
+			const w = afterWord[0].toLowerCase();
+			if (!MATH_WORDS.has(w) && (afterWord[0].length >= 3 || SHORT_PROSE_WORDS.has(w))) {
 				return { role: "bridge", hardForTts: false };
 			}
 		}
@@ -1528,13 +1550,13 @@ function buildInlineReplacedNodes(block, replacements, unmaskRefNodeIndices = nu
 			// collapse stray PDF italic-kerning whitespace before `-word`, and normalize compound `−` -> `-`.
 			const prevChar = rep.start > 0 ? flat.text[rep.start - 1] : "";
 			const rest = flat.text.slice(rep.end);
-			const kerningCompound = rest.match(/^(\s+)([-–−])(?=[A-Za-z]{2,})/);
+			const kerningCompound = rest.match(COMPOUND_KERNING_AFTER_RE);
 			if (kerningCompound) {
 				nextCursor = rep.end + kerningCompound[1].length;
 				if (kerningCompound[2] === "−") {
 					normalizeCompoundMinusAt.add(nextCursor);
 				}
-			} else if (/^−(?=[A-Za-z]{2,})/.test(rest)) {
+			} else if (COMPOUND_MINUS_AFTER_RE.test(rest)) {
 				normalizeCompoundMinusAt.add(rep.end);
 			}
 
@@ -1799,7 +1821,7 @@ function replaceInlineInSegmentText(segText, rawText, spokenText, context = "") 
 				const re = new RegExp(pat);
 				if (re.test(segText)) {
 					return segText.replace(re, (_, pre, _mid, post) => {
-						const cleanPost = post.replace(/^\s*([-–−])(?=[A-Za-z]{2,})/, (_, dash) => (dash === "−" ? "-" : dash));
+						const cleanPost = post.replace(/^\s*([-–−])(?=(?:\p{Script=Latin}[\u0300-\u036f¨´`ˆ˜¯ˇ˘˙˚˛˝]*){2,})/u, (_, dash) => (dash === "−" ? "-" : dash));
 						return `${pre}${spokenText}${cleanPost}`;
 					});
 				}
@@ -2083,6 +2105,45 @@ function computeEffectivePlaybackSpeed(baseSpeed, matchedKind, cfg = {}) {
 	return Math.max(0.5, Math.min(baseSpeed, target));
 }
 
+// Classify whether a segment belongs to a standalone math/table/figure block
+// (returns `{ kind, refKey }` or `null`) for optional breathing pauses.
+function getSegmentBlockTarget(segment, slowdownIndex, cfg, opts = {}) {
+	if (!segment || !slowdownIndex) return null;
+	const unwrap = typeof opts.waive === "function" ? opts.waive : (x) => x;
+	const seg = unwrap(segment);
+	if (!seg) return null;
+	const sp = unwrap(seg.sourcePosition);
+	const pageIndex = sp?.pageIndex;
+	if (!Number.isInteger(pageIndex)) return null;
+	const pos = unwrap(seg.position);
+	const posStart = unwrap(pos?.start);
+	const topBlock = posStart?.[0];
+	if (!Number.isInteger(topBlock)) return null;
+
+	const bucket = slowdownIndex.get(pageIndex)?.get(topBlock);
+	if (!bucket || !bucket.blockTargets.length) return null;
+	for (const bt of bucket.blockTargets) {
+		if (!posMatchesBlockRef(posStart, bt.blockRef)) continue;
+		if (bt.kind === "image" && !cfg?.includeImages) continue;
+		return { kind: bt.kind, refKey: `${pageIndex}:${bt.blockRef.join(".")}` };
+	}
+	return null;
+}
+
+// Compute extra silence (ms) to insert between `prevSeg` and `nextSeg` when
+// entering or leaving a display equation, table, or figure block (never pauses
+// between two segments inside the SAME multi-segment block).
+function computeBreathingPauseMs(prevSeg, nextSeg, slowdownIndex, cfg, opts = {}) {
+	if (!cfg || cfg.enabled === false || !cfg.pauseAroundBlocks || !slowdownIndex) return 0;
+	const pauseMs = Math.max(0, Math.min(1200, Math.round(Number(cfg.pauseAroundBlocksMs) || 350)));
+	if (!pauseMs) return 0;
+	const prevTarget = getSegmentBlockTarget(prevSeg, slowdownIndex, cfg, opts);
+	const nextTarget = getSegmentBlockTarget(nextSeg, slowdownIndex, cfg, opts);
+	if (!prevTarget && !nextTarget) return 0;
+	if (prevTarget && nextTarget && prevTarget.refKey === nextTarget.refKey) return 0;
+	return pauseMs;
+}
+
 if (typeof module !== "undefined" && module.exports) {
 	module.exports = {
 		parseTextMap,
@@ -2107,6 +2168,8 @@ if (typeof module !== "undefined" && module.exports) {
 		hasAnySlowdownEnabled,
 		classifySegmentForSlowdown,
 		computeEffectivePlaybackSpeed,
+		getSegmentBlockTarget,
+		computeBreathingPauseMs,
 		makeFormulaKey,
 		getBlockFullText,
 		isMathUnicodeCode,

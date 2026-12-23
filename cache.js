@@ -270,6 +270,38 @@ function createCacheStore(io) {
 		return bucket;
 	}
 
+	async function getDocNotation(docKey) {
+		const doc = await loadDoc(docKey);
+		const n = doc.notation && typeof doc.notation === "object" ? doc.notation : {};
+		return {
+			auto: Array.isArray(n.auto) ? n.auto.map((e) => ({ ...e })) : [],
+			user: Array.isArray(n.user) ? n.user.map((e) => ({ ...e })) : [],
+			llmExtracted: !!n.llmExtracted,
+			updatedAt: Number(n.updatedAt) || 0,
+		};
+	}
+
+	async function setDocNotation(docKey, patch = {}) {
+		if (!docKey) return null;
+		const doc = await loadDoc(docKey);
+		const prev = doc.notation && typeof doc.notation === "object" ? doc.notation : {};
+		const cleanList = (arr) => (Array.isArray(arr) ? arr : [])
+			.filter((e) => e && typeof e.symbol === "string" && e.symbol.trim() && typeof e.meaning === "string" && e.meaning.trim())
+			.map((e) => ({
+				symbol: e.symbol.trim().slice(0, 32),
+				meaning: e.meaning.trim().slice(0, 80),
+				...(e.source ? { source: String(e.source) } : {}),
+			}));
+		doc.notation = {
+			auto: patch.auto !== undefined ? cleanList(patch.auto) : cleanList(prev.auto),
+			user: patch.user !== undefined ? cleanList(patch.user) : cleanList(prev.user),
+			llmExtracted: patch.llmExtracted !== undefined ? !!patch.llmExtracted : !!prev.llmExtracted,
+			updatedAt: Date.now(),
+		};
+		await saveDoc(docKey, doc);
+		return doc.notation;
+	}
+
 	async function clearDoc(docKey, styleHash = null) {
 		if (!docKey) return;
 		if (styleHash) {
@@ -376,6 +408,8 @@ function createCacheStore(io) {
 		getStyleFormulaRecords,
 		getStyleUsage,
 		getVisualIndex,
+		getDocNotation,
+		setDocNotation,
 		putFormulas,
 		recordCallUsage,
 		flush,

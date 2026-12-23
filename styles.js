@@ -276,47 +276,318 @@ function escapeRegExp(s) {
 	return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-// Select up to `maxEntries` recurring notation pairs already translated in this
-// document that actually appear in the current batch (0 tokens when none apply).
-function buildBatchNotationGlossary(visualIndex, manifestItems, maxEntries = 10) {
-	if (!visualIndex || !visualIndex.size || !Array.isArray(manifestItems) || !manifestItems.length) {
-		return [];
+// --- Paper-Level Notation Consistency (0-token Heuristic + Optional LLM) ---
+
+const NOTATION_STOPWORDS = new Set((
+	"a an the this that these those it its they them their we us our you your he she his her " +
+	"is are was were be been being have has had do does did will would shall should can could may might must " +
+	"and or but if then else when where while which who whom whose what how why so as at by for from in into " +
+	"of on onto out over to under up with without within between through during before after above below " +
+	"all any both each few more most other some such no nor not only own same than too very also just even " +
+	"here there now thus hence therefore however moreover furthermore indeed namely let denote denotes " +
+	"one two three four five six seven eight nine ten zero first second third last next section theorem lemma " +
+	"proposition corollary remark definition proof equation figure table page paper work note case"
+).split(/\s+/));
+
+const NOTATION_HEADING_RE = /\b(notation|preliminar|convention|setup|terminology|definition|symbol|background)\b/i;
+
+function getBlockPlainTextForNotation(block) {
+	if (!block || !Array.isArray(block.content)) return "";
+	let s = "";
+	for (const n of block.content) {
+		if (typeof n?.text === "string") s += n.text;
 	}
-	// Group by rawText; skip ambiguous rawText that has conflicting spoken forms
-	const byRaw = new Map();
-	for (const [key, spoken] of visualIndex.entries()) {
-		const sep = key.indexOf("\u0000");
-		if (sep <= 0) continue;
-		const raw = key.slice(0, sep).trim();
-		const cleanSpoken = String(spoken || "").trim();
-		if (!raw || !cleanSpoken || raw.length > 20 || cleanSpoken.length > 48) continue;
-		// Skip trivial single ASCII letters (too ambiguous across fonts)
-		if (/^[A-Za-z0-9]$/.test(raw)) continue;
-		const existing = byRaw.get(raw);
-		if (existing === undefined) {
-			byRaw.set(raw, cleanSpoken);
-		} else if (existing !== cleanSpoken) {
-			byRaw.set(raw, null); // ambiguous across fonts/contexts
+	return s.replace(/\s+/g, " ").trim();
+}
+
+function collectNotationBlocks(structure) {
+	const out = [];
+	const walk = (list) => {
+		if (!Array.isArray(list)) return;
+		for (const item of list) {
+			if (!item || typeof item !== "object") continue;
+			if (Array.isArray(item.content) && item.content.some((c) => typeof c?.text === "string")) {
+				out.push(item);
+			} else if (Array.isArray(item.content)) {
+				walk(item.content);
+			}
+		}
+	};
+	walk(structure?.content);
+	return out;
+}
+
+function isLikelyNotationSymbol(sym) {
+	const s = String(sym || "").trim();
+	if (!s || s.length > 18) return false;
+	if (/[.,;:!?]/.test(s)) return false;
+	if (/^\d+(?:\.\d+)?$/.test(s)) return false;
+	const lower = s.toLowerCase();
+	if (NOTATION_STOPWORDS.has(lower)) return false;
+	// Reject plain lowercase English words of length >= 2 (like "space", "norm", "map")
+	if (/^[a-z]{2,}$/.test(s)) return false;
+	// Reject capitalized plain English words of length >= 3 with no math chars (like "The", "Assume", "Proof")
+	if (/^[A-Z][a-z]{2,}$/.test(s)) return false;
+	// Must contain at least one letter or math/Greek symbol
+	return /[A-Za-z\u0370-\u03ff\u2100-\u22ff\u27c0-\u2aff\u0127\u05d0-\u05d3]/.test(s);
+}
+
+function cleanNotationMeaning(raw) {
+	let s = String(raw || "").replace(/\s+/g, " ").trim();
+	// Stop at sentence/clause boundaries or math-heavy continuations
+	s = s.split(/(?:[.;:!?]|\s+(?:where|which|that|such\s+that|and\s+let|for\s+(?:all|every|any|each)|with\s+the\s+property|defined\s+by|given\s+by)\b|,)/i)[0].trim();
+	// Trim trailing dangling prepositions/articles
+	s = s.replace(/\s+(?:of|in|on|at|to|for|by|with|and|or|the|a|an)$/i, "").trim();
+	if (s.length < 3 || s.length > 54) return "";
+	const words = s.split(/\s+/);
+	if (words.length > 8) s = words.slice(0, 7).join(" ");
+	// Skip meanings that are mostly raw symbols rather than spoken words
+	if (!/[A-Za-z]{3,}/.test(s)) return "";
+	return s;
+}
+
+function extractPaperNotationHeuristic(structure, maxEntries = 20) {
+	const blocks = collectNotationBlocks(structure);
+	if (!blocks.length) return [];
+
+	// Inspect early document (abstract + intro + preliminaries) plus any explicit Notation section
+	const earlyLimit = Math.min(blocks.length, Math.max(45, Math.min(160, Math.ceil(blocks.length * 0.4))));
+	const selected = new Set();
+	let inNotationSection = false;
+	let notationSectionCount = 0;
+	for (let i = 0; i < blocks.length; i++) {
+		const b = blocks[i];
+		const text = getBlockPlainTextForNotation(b);
+		if (!text) continue;
+		if (b.type === "heading") {
+			inNotationSection = NOTATION_HEADING_RE.test(text);
+			notationSectionCount = 0;
+		}
+		if (i < earlyLimit) {
+			selected.add(i);
+		} else if (inNotationSection && notationSectionCount < 25) {
+			selected.add(i);
+			notationSectionCount++;
 		}
 	}
-	if (!byRaw.size) return [];
+
+	const symPat = "([^\\s,.;:!?()\\[\\]{}]{1,16}(?:\\([^()]{1,10}\\))?)";
+	const meaningPat = "((?:the|a|an)\\s+[A-Za-z\\u00c0-\\u024f][A-Za-z0-9\\u00c0-\\u024f'’\\-\\s]{2,56})";
+	const patterns = [
+		new RegExp(`\\b(?:denote|denotes|denoted)\\s+by\\s+${symPat}\\s+${meaningPat}`, "gi"),
+		new RegExp(`\\b(?:let|where)\\s+${symPat}\\s+(?:denote|denotes|be|is|represent|represents|stand\\s+for|stands\\s+for)\\s+${meaningPat}`, "gi"),
+		new RegExp(`(?:^|[.;:]\\s+|,\\s+)${symPat}\\s+(?:denotes|stands\\s+for|represents)\\s+${meaningPat}`, "gi"),
+		new RegExp(`\\bwe\\s+(?:write|use)\\s+${symPat}\\s+(?:for|to\\s+denote)\\s+${meaningPat}`, "gi"),
+	];
+
+	const bySym = new Map();
+	for (const idx of [...selected].sort((a, b) => a - b)) {
+		const b = blocks[idx];
+		if (b.type === "math" || b.type === "table" || b.type === "image" || b.type === "note") continue;
+		const text = getBlockPlainTextForNotation(b);
+		if (!text || text.length < 10) continue;
+		for (const re of patterns) {
+			re.lastIndex = 0;
+			let m;
+			while ((m = re.exec(text)) !== null) {
+				const sym = String(m[1] || "").trim();
+				const meaning = cleanNotationMeaning(m[2]);
+				if (!isLikelyNotationSymbol(sym) || !meaning) continue;
+				if (!bySym.has(sym)) {
+					bySym.set(sym, { symbol: sym, meaning, source: "heuristic" });
+					if (bySym.size >= maxEntries) return [...bySym.values()];
+				}
+			}
+		}
+	}
+	return [...bySym.values()];
+}
+
+function buildNotationExcerptFromSDT(structure, maxChars = 3600) {
+	const blocks = collectNotationBlocks(structure);
+	if (!blocks.length) return "";
+	const priority = [];
+	const early = [];
+	let inNotation = false;
+	let sectionQuota = 0;
+	for (let i = 0; i < blocks.length; i++) {
+		const b = blocks[i];
+		if (b.type === "table" || b.type === "image" || b.type === "note") continue;
+		const text = getBlockPlainTextForNotation(b);
+		if (!text) continue;
+		if (b.type === "heading") {
+			inNotation = NOTATION_HEADING_RE.test(text);
+			sectionQuota = 0;
+		}
+		if (inNotation && sectionQuota < 20) {
+			priority.push(text);
+			sectionQuota++;
+		} else if (i < 55) {
+			early.push(text);
+		}
+	}
+	const combined = [...priority, ...early];
+	let out = "";
+	for (const chunk of combined) {
+		if (out.length + chunk.length + 2 > maxChars) {
+			const remain = maxChars - out.length;
+			if (remain > 80) out += (out ? "\n" : "") + chunk.slice(0, remain);
+			break;
+		}
+		out += (out ? "\n" : "") + chunk;
+	}
+	return out;
+}
+
+function buildNotationExtractionPrompts(excerpt) {
+	return {
+		systemPrompt: [
+			"Extract recurring paper-specific mathematical notation from the excerpt for consistent TTS narration.",
+			"Return ONLY a JSON object mapping symbol -> concise spoken name (at most 16 entries), e.g. {\"H\":\"Hilbert space H\",\"F\":\"the Fourier transform\",\"C^beta\":\"beta-Hölder space\"}.",
+			"Include only non-obvious recurring symbols, spaces, or operators defined by this paper; omit trivial single-use indices like i, j, k, n.",
+			"Values must be plain spoken English words (no LaTeX, markdown, or math symbols).",
+		].join("\n"),
+		userPrompt: `Paper excerpt:\n${String(excerpt || "").slice(0, 3800)}`,
+	};
+}
+
+function parseNotationExtractionJson(text, maxEntries = 18) {
+	if (typeof text !== "string" || !text.trim()) return [];
+	let cleaned = text.trim();
+	const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/i);
+	if (fence) cleaned = fence[1].trim();
+	let parsed = null;
+	try {
+		parsed = JSON.parse(cleaned);
+	} catch {
+		const first = cleaned.indexOf("{");
+		const last = cleaned.lastIndexOf("}");
+		if (first >= 0 && last > first) {
+			try { parsed = JSON.parse(cleaned.slice(first, last + 1)); } catch {}
+		}
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+	const out = [];
+	for (const [k, v] of Object.entries(parsed)) {
+		const symbol = String(k || "").trim();
+		const meaning = sanitizeSpokenText(String(v || ""));
+		if (!symbol || !meaning || symbol.length > 24 || meaning.length > 64) continue;
+		out.push({ symbol, meaning, source: "llm" });
+		if (out.length >= maxEntries) break;
+	}
+	return out;
+}
+
+function parseNotationLines(text) {
+	const out = [];
+	for (const rawLine of String(text || "").split(/\r?\n/)) {
+		const line = rawLine.trim();
+		if (!line || line.startsWith("#")) continue;
+		const sep = line.match(/^([^=:→]+?)\s*(?:=|→|:)\s*(.+)$/);
+		if (!sep) continue;
+		const symbol = sep[1].trim();
+		const meaning = sanitizeSpokenText(sep[2]);
+		if (symbol && meaning) out.push({ symbol, meaning, source: "user" });
+	}
+	return out;
+}
+
+function formatNotationLines(entries) {
+	return (Array.isArray(entries) ? entries : [])
+		.filter((e) => e?.symbol && e?.meaning)
+		.map((e) => `${e.symbol} = ${e.meaning}`)
+		.join("\n");
+}
+
+function notationSymbolMatchesHaystack(symbol, haystack) {
+	if (!symbol || !haystack) return false;
+	const isAsciiWord = /^[A-Za-z0-9]+$/.test(symbol);
+	return isAsciiWord
+		? new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(symbol)}(?![A-Za-z0-9])`).test(haystack)
+		: haystack.includes(symbol);
+}
+
+// Select up to `maxEntries` recurring notation pairs (user per-PDF overrides,
+// paper-level auto/LLM notation, and earlier visual-index translations) that
+// keep spoken names consistent across all batches in the document.
+function buildBatchNotationGlossary(visualIndex, manifestItems, maxEntries = 12, paperNotation = null) {
+	if (!Array.isArray(manifestItems) || !manifestItems.length) {
+		return [];
+	}
 
 	const haystack = manifestItems
 		.map((m) => `${m.rawText || ""} ${m.context || ""}`)
 		.join("\n");
 
 	const out = [];
-	for (const [symbol, spoken] of byRaw.entries()) {
-		if (!spoken) continue;
-		const isAsciiWord = /^[A-Za-z0-9]+$/.test(symbol);
-		const matches = isAsciiWord
-			? new RegExp(`(?<![A-Za-z0-9])${escapeRegExp(symbol)}(?![A-Za-z0-9])`).test(haystack)
-			: haystack.includes(symbol);
-		if (matches) {
-			out.push({ symbol, spoken });
-			if (out.length >= maxEntries) break;
+	const seen = new Set();
+	const pushEntry = (symbol, spoken) => {
+		const sym = String(symbol || "").trim();
+		const spk = String(spoken || "").trim();
+		if (!sym || !spk || seen.has(sym) || out.length >= maxEntries) return;
+		seen.add(sym);
+		out.push({ symbol: sym, spoken: spk });
+	};
+
+	// 1. User per-PDF notation overrides (highest priority; always include small lists
+	//    even when PDF text extraction mangles calligraphic/script glyphs)
+	const userList = Array.isArray(paperNotation?.user) ? paperNotation.user : [];
+	const includeAllUser = userList.length <= 6;
+	for (const entry of userList) {
+		if (!entry?.symbol || !entry?.meaning) continue;
+		if (includeAllUser || notationSymbolMatchesHaystack(entry.symbol, haystack)) {
+			pushEntry(entry.symbol, entry.meaning);
 		}
 	}
+
+	// 2. Paper-level auto/LLM notation matching this batch (plus up to 3 global
+	//    non-matched entries when the paper has a compact notation table)
+	const autoList = Array.isArray(paperNotation?.auto) ? paperNotation.auto : [];
+	const unmatchedAuto = [];
+	for (const entry of autoList) {
+		if (!entry?.symbol || !entry?.meaning || seen.has(entry.symbol)) continue;
+		if (notationSymbolMatchesHaystack(entry.symbol, haystack)) {
+			pushEntry(entry.symbol, entry.meaning);
+		} else {
+			unmatchedAuto.push(entry);
+		}
+	}
+
+	// 3. Earlier batch visual-index translations matching this batch
+	if (visualIndex && visualIndex.size && out.length < maxEntries) {
+		const byRaw = new Map();
+		for (const [key, spoken] of visualIndex.entries()) {
+			const sep = key.indexOf("\u0000");
+			if (sep <= 0) continue;
+			const raw = key.slice(0, sep).trim();
+			const cleanSpoken = String(spoken || "").trim();
+			if (!raw || !cleanSpoken || raw.length > 20 || cleanSpoken.length > 48) continue;
+			if (/^[A-Za-z0-9]$/.test(raw)) continue;
+			const existing = byRaw.get(raw);
+			if (existing === undefined) {
+				byRaw.set(raw, cleanSpoken);
+			} else if (existing !== cleanSpoken) {
+				byRaw.set(raw, null);
+			}
+		}
+		for (const [symbol, spoken] of byRaw.entries()) {
+			if (!spoken || seen.has(symbol)) continue;
+			if (notationSymbolMatchesHaystack(symbol, haystack)) {
+				pushEntry(symbol, spoken);
+				if (out.length >= maxEntries) break;
+			}
+		}
+	}
+
+	// Fill up to 3 remaining slots with top paper-level auto/LLM entries (helps
+	// calligraphic/script symbols whose raw PDF glyph differs from its visual form)
+	let globalCarry = 0;
+	for (const entry of unmatchedAuto) {
+		if (globalCarry >= 3 || out.length >= maxEntries) break;
+		pushEntry(entry.symbol, entry.meaning);
+		globalCarry++;
+	}
+
 	return out;
 }
 
@@ -392,6 +663,12 @@ if (typeof module !== "undefined" && module.exports) {
 		resolveTableStylePrompt,
 		resolveImageStylePrompt,
 		buildSystemPrompt,
+		extractPaperNotationHeuristic,
+		buildNotationExcerptFromSDT,
+		buildNotationExtractionPrompts,
+		parseNotationExtractionJson,
+		parseNotationLines,
+		formatNotationLines,
 		buildBatchNotationGlossary,
 		buildBatchUserPrompt,
 		parseBatchResponseJson,

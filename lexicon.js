@@ -120,6 +120,8 @@ const BLACKBOARD_SPOKEN = {
 	"ℸ": "daleth",
 	"ד": "daleth",
 	"ℏ": "aitch bar",
+	"ħ": "aitch bar",
+	"ℎ": "aitch",
 	"∞": "infinity",
 	"∅": "the empty set",
 	"∇": "nabla",
@@ -682,7 +684,7 @@ const LATEX_REPAIR_MAP = {
 	times: "times", cdot: "times", pm: "plus or minus", mp: "minus or plus",
 	infty: "infinity", partial: "partial", nabla: "nabla",
 	forall: "for all", exists: "there exists", neg: "not",
-	emptyset: "the empty set", varnothing: "the empty set", ell: "little ell",
+	emptyset: "the empty set", varnothing: "the empty set", ell: "little ell", hbar: "aitch bar",
 	circ: "composed with", cup: "union", cap: "intersect",
 	oplus: "direct sum", otimes: "tensor", perp: "perp",
 };
@@ -712,6 +714,7 @@ const PROSE_PRONUNCIATION_RULES = [
 	{ re: /\bEuler\b/g, replace: () => "Oiler" },
 	{ re: /\bCauchy\b/g, replace: () => "Coshee" },
 	{ re: /\bLebesgue\b/g, replace: () => "Lebeg" },
+	{ re: /\b([Ll])ipschitz/g, replace: (m) => (m[1] === "L" ? "Lipshitz" : "lipshitz") },
 	{ re: /\bGalois\b/g, replace: () => "Galwah" },
 	{ re: /\bDirichlet\b/g, replace: () => "Dirishlay" },
 	{ re: /\bFr[eé]chet\b/g, replace: () => "Freshay" },
@@ -745,38 +748,97 @@ const PROSE_PRONUNCIATION_RULES = [
 	{ re: /\bFig\.(?=\s*[\dA-Z])/g, replace: () => "Figure" },
 ];
 
-// Return sorted, non-overlapping pronunciation replacements [{ start, end, spokenText }]
-// for a prose block string, or `[]` when no rules match.
-function findProsePronunciationFixes(text) {
-	if (typeof text !== "string" || text.length < 3) return [];
-	const matches = [];
-	for (const rule of PROSE_PRONUNCIATION_RULES) {
-		rule.re.lastIndex = 0;
-		let m;
-		while ((m = rule.re.exec(text)) !== null) {
-			const start = m.index;
-			const end = start + m[0].length;
-			const spokenText = rule.replace(m, text, end);
-			if (spokenText && spokenText !== m[0]) {
-				matches.push({ start, end, spokenText });
-			}
-			if (m[0].length === 0) rule.re.lastIndex++;
-		}
+// Parse user-defined custom pronunciation entries from JSON string or array:
+// `[{ from: "Lipschitz", to: "Lipshitz", caseSensitive: false }, ...]`
+function parseCustomPronunciations(raw) {
+	let list = raw;
+	if (typeof raw === "string") {
+		try { list = JSON.parse(raw); } catch { return []; }
 	}
-	if (!matches.length) return [];
-	matches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+	if (!Array.isArray(list)) return [];
 	const out = [];
-	let lastEnd = -1;
-	for (const m of matches) {
-		if (m.start < lastEnd) continue;
-		out.push(m);
-		lastEnd = m.end;
+	for (const item of list) {
+		if (!item || typeof item !== "object") continue;
+		const from = String(item.from || "").trim();
+		const to = String(item.to ?? "").trim();
+		if (!from || !to) continue;
+		out.push({ from, to, caseSensitive: !!item.caseSensitive });
 	}
 	return out;
 }
 
-function applyProsePronunciationsToText(text) {
-	const fixes = findProsePronunciationFixes(text);
+// Compile user custom pronunciations into boundary-safe Unicode regex rules.
+// Sorted longest-first so multi-word phrases (e.g. `Planck constant`) take
+// precedence over single-word prefixes (`Planck`), and run BEFORE built-in
+// rules so users can override any default pronunciation.
+function compileCustomPronunciationRules(entries) {
+	const list = parseCustomPronunciations(entries);
+	if (!list.length) return [];
+	const sorted = [...list].sort((a, b) => b.from.length - a.from.length);
+	const rules = [];
+	const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	for (const item of sorted) {
+		const leftAlnum = /^[\p{L}\p{N}]/u.test(item.from);
+		const rightAlnum = /[\p{L}\p{N}]$/u.test(item.from);
+		const pattern = `${leftAlnum ? "(?<![\\p{L}\\p{N}])" : ""}${esc(item.from)}${rightAlnum ? "(?![\\p{L}\\p{N}])" : ""}`;
+		try {
+			const re = new RegExp(pattern, item.caseSensitive ? "gu" : "giu");
+			const spoken = item.to;
+			rules.push({ re, replace: () => spoken });
+		} catch {
+			// Skip malformed rule defensively
+		}
+	}
+	return rules;
+}
+
+// Return sorted, non-overlapping pronunciation replacements [{ start, end, spokenText }]
+// for a prose block string, or `[]` when no rules match.
+// Optional `customRules` (array of compiled rules or raw `{from, to}` entries)
+// take precedence over built-in `PROSE_PRONUNCIATION_RULES`.
+function findProsePronunciationFixes(text, customRules = null, includeBuiltins = true) {
+	if (typeof text !== "string" || !text.length) return [];
+	const compiledCustom = Array.isArray(customRules) && customRules.length
+		? (customRules[0]?.re instanceof RegExp ? customRules : compileCustomPronunciationRules(customRules))
+		: [];
+	if (!compiledCustom.length && (!includeBuiltins || text.length < 3)) return [];
+
+	const collect = (rules, priority) => {
+		const found = [];
+		for (const rule of rules) {
+			rule.re.lastIndex = 0;
+			let m;
+			while ((m = rule.re.exec(text)) !== null) {
+				const start = m.index;
+				const end = start + m[0].length;
+				const spokenText = rule.replace(m, text, end);
+				if (spokenText && spokenText !== m[0]) {
+					found.push({ start, end, spokenText, priority });
+				}
+				if (m[0].length === 0) rule.re.lastIndex++;
+			}
+		}
+		return found;
+	};
+
+	const matches = [
+		...collect(compiledCustom, 0),
+		...(includeBuiltins ? collect(PROSE_PRONUNCIATION_RULES, 1) : []),
+	];
+	if (!matches.length) return [];
+	// Prefer custom rules over built-ins on identical/overlapping spans, then longer match
+	matches.sort((a, b) => a.start - b.start || a.priority - b.priority || (b.end - b.start) - (a.end - a.start));
+	const out = [];
+	for (const m of matches) {
+		if (out.some((prev) => m.start < prev.end && m.end > prev.start)) continue;
+		out.push({ start: m.start, end: m.end, spokenText: m.spokenText });
+	}
+	out.sort((a, b) => a.start - b.start);
+	return out;
+}
+
+function applyProsePronunciationsToText(text, customRules = null) {
+	const fixes = findProsePronunciationFixes(text, customRules);
 	if (!fixes.length) return text;
 	let out = "";
 	let cursor = 0;
@@ -796,9 +858,11 @@ function inspectAndRepairSpoken(spokenText, rawText = "", options = {}) {
 	}
 
 	let text = original.replace(/[`$]/g, "");
+	const customRules = options.customPronunciationRules
+		|| (options.customPronunciations ? compileCustomPronunciationRules(options.customPronunciations) : null);
 
 	if (shouldUseEnglishLexicon(options)) {
-		text = applyProsePronunciationsToText(text);
+		text = applyProsePronunciationsToText(text, customRules);
 
 		// Repair common slipped LaTeX commands (`\mathbb{R}` -> `ar`, `\alpha` -> `alpha`, `\leq` -> `is at most`)
 		if (text.includes("\\")) {
@@ -819,6 +883,18 @@ function inspectAndRepairSpoken(spokenText, rawText = "", options = {}) {
 			}
 		}
 		text = replaced;
+	} else if (customRules && customRules.length) {
+		// Even when English lexicon is off (e.g. non-English paper), still honor user's custom rules only
+		const fixes = findProsePronunciationFixes(text, customRules, false);
+		if (fixes.length) {
+			let out = "";
+			let cursor = 0;
+			for (const f of fixes) {
+				out += text.slice(cursor, f.start) + f.spokenText;
+				cursor = f.end;
+			}
+			text = out + text.slice(cursor);
+		}
 	}
 	text = text
 		.replace(/\s+([,.;:!?])/g, "$1")
@@ -845,6 +921,8 @@ if (typeof module !== "undefined" && module.exports) {
 		PROSE_PRONUNCIATION_RULES,
 		shouldUseEnglishLexicon,
 		trySpeakSimpleFormula,
+		parseCustomPronunciations,
+		compileCustomPronunciationRules,
 		findProsePronunciationFixes,
 		applyProsePronunciationsToText,
 		detectSpokenLeaks,

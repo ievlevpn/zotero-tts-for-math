@@ -103,6 +103,9 @@
 		const tablesCb = el("tfm-include-tables");
 		const imagesCb = el("tfm-include-images");
 		const localLexiconCb = el("tfm-local-lexicon");
+		const paperNotationCb = el("tfm-paper-notation-enabled");
+		const paperNotationLlmRow = el("tfm-paper-notation-llm-row");
+		const paperNotationLlmCb = el("tfm-paper-notation-llm");
 		const autoJitCb = el("tfm-auto-jit");
 		const batchSizeIn = el("tfm-batch-size");
 		const concurrencyIn = el("tfm-concurrency");
@@ -121,6 +124,15 @@
 		const slowdownCapLabel = el("tfm-slowdown-cap-label");
 		const slowdownCapIn = el("tfm-slowdown-cap");
 		const slowdownHintEl = el("tfm-slowdown-hint");
+		const pauseBlocksCb = el("tfm-pause-around-blocks");
+		const pauseMsRow = el("tfm-pause-ms-row");
+		const pauseMsIn = el("tfm-pause-ms");
+
+		const pronListEl = el("tfm-pron-list");
+		const pronAddBtn = el("tfm-pron-add");
+		const pronTestIn = el("tfm-pron-test-in");
+		const pronTestBtn = el("tfm-pron-test-btn");
+		const pronTestOut = el("tfm-pron-test-out");
 
 		const cacheStatsEl = el("tfm-cache-stats");
 		const tokenStatsEl = el("tfm-token-stats");
@@ -234,6 +246,107 @@
 			extraIn.value = cfg.extraInstructions || "";
 		}
 
+		function speakPreview(text) {
+			const clean = String(text || "").trim();
+			if (!clean) return;
+			try {
+				const synth = window.speechSynthesis;
+				if (!synth || typeof SpeechSynthesisUtterance === "undefined") return;
+				synth.cancel();
+				const utt = new SpeechSynthesisUtterance(clean);
+				const voices = synth.getVoices ? synth.getVoices() : [];
+				const enVoice = voices.find((v) => /^en[-_]/i.test(v.lang) && v.default)
+					|| voices.find((v) => /^en[-_]/i.test(v.lang));
+				if (enVoice) utt.voice = enVoice;
+				synth.speak(utt);
+			} catch {}
+		}
+
+		let pronEntries = [];
+
+		function saveCustomPronunciations() {
+			const clean = pronEntries
+				.map((e) => ({
+					from: String(e.from || "").trim(),
+					to: String(e.to || "").trim(),
+					caseSensitive: !!e.caseSensitive,
+				}))
+				.filter((e) => e.from && e.to);
+			setPref("customPronunciationsJson", JSON.stringify(clean));
+		}
+
+		function renderPronunciationList() {
+			pronListEl.replaceChildren();
+			if (!pronEntries.length) {
+				const empty = document.createElementNS("http://www.w3.org/1999/xhtml", "div");
+				empty.className = "tfm-hint";
+				empty.style.margin = "2px 0 4px";
+				empty.textContent = "No custom overrides yet. Click “+ Add pronunciation” to override any name or symbol.";
+				pronListEl.append(empty);
+				return;
+			}
+			const XHTML = "http://www.w3.org/1999/xhtml";
+			pronEntries.forEach((entry, idx) => {
+				const row = document.createElementNS(XHTML, "div");
+				row.className = "tfm-pron-row";
+
+				const fromIn = document.createElementNS(XHTML, "input");
+				fromIn.type = "text";
+				fromIn.placeholder = "Word or symbol (e.g. Kähler, ℏ)";
+				fromIn.value = entry.from || "";
+				fromIn.addEventListener("change", () => {
+					pronEntries[idx].from = fromIn.value.trim();
+					saveCustomPronunciations();
+				});
+
+				const arrow = document.createElementNS(XHTML, "span");
+				arrow.className = "tfm-pron-arrow";
+				arrow.textContent = "→";
+
+				const toIn = document.createElementNS(XHTML, "input");
+				toIn.type = "text";
+				toIn.placeholder = "Spoken as (e.g. Kayler, H-bar)";
+				toIn.value = entry.to || "";
+				toIn.addEventListener("change", () => {
+					pronEntries[idx].to = toIn.value.trim();
+					saveCustomPronunciations();
+				});
+
+				const caseLabel = document.createElementNS(XHTML, "label");
+				caseLabel.className = "tfm-pron-case";
+				caseLabel.title = "Match exact uppercase/lowercase";
+				const caseCb = document.createElementNS(XHTML, "input");
+				caseCb.type = "checkbox";
+				caseCb.checked = !!entry.caseSensitive;
+				caseCb.addEventListener("change", () => {
+					pronEntries[idx].caseSensitive = caseCb.checked;
+					saveCustomPronunciations();
+				});
+				caseLabel.append(caseCb, "Aa");
+
+				const testRowBtn = document.createElementNS(XHTML, "button");
+				testRowBtn.type = "button";
+				testRowBtn.className = "tfm-small-btn";
+				testRowBtn.textContent = "▶";
+				testRowBtn.title = "Hear spoken pronunciation";
+				testRowBtn.addEventListener("click", () => speakPreview(toIn.value || fromIn.value));
+
+				const delBtn = document.createElementNS(XHTML, "button");
+				delBtn.type = "button";
+				delBtn.className = "tfm-small-btn";
+				delBtn.textContent = "×";
+				delBtn.title = "Remove pronunciation rule";
+				delBtn.addEventListener("click", () => {
+					pronEntries.splice(idx, 1);
+					saveCustomPronunciations();
+					renderPronunciationList();
+				});
+
+				row.append(fromIn, arrow, toIn, caseLabel, testRowBtn, delBtn);
+				pronListEl.append(row);
+			});
+		}
+
 		function syncSlowdownUI(cfg) {
 			slowdownDisplayCb.checked = !!cfg.slowdownDisplay;
 			slowdownInlineHeavyCb.checked = !!cfg.slowdownInlineHeavy;
@@ -267,6 +380,10 @@
 				const at15 = api.formulas.computeEffectivePlaybackSpeed(1.5, "display", cfg);
 				slowdownHintEl.textContent = `Example: 2.0× → ${at2.toFixed(2)}× · 1.5× → ${at15.toFixed(2)}× (never speeds up above your base reading speed).`;
 			}
+
+			pauseBlocksCb.checked = !!cfg.pauseAroundBlocks;
+			pauseMsIn.value = String(cfg.pauseAroundBlocksMs);
+			pauseMsRow.style.display = cfg.pauseAroundBlocks ? "" : "none";
 		}
 
 		function loadAll() {
@@ -280,11 +397,16 @@
 			tablesCb.checked = cfg.includeTables;
 			imagesCb.checked = cfg.includeImages;
 			localLexiconCb.checked = cfg.useLocalLexicon;
+			paperNotationCb.checked = cfg.paperNotationEnabled;
+			paperNotationLlmCb.checked = cfg.paperNotationUseLlm;
+			paperNotationLlmRow.style.display = cfg.paperNotationEnabled ? "" : "none";
 			autoJitCb.checked = cfg.autoJit;
 			batchSizeIn.value = String(cfg.batchSize);
 			concurrencyIn.value = String(cfg.concurrency);
 			prefetchIn.value = String(cfg.prefetchPages);
 			scaleIn.value = String(cfg.cropScale);
+			pronEntries = (cfg.customPronunciations || []).map((e) => ({ ...e }));
+			renderPronunciationList();
 		}
 
 		loadAll();
@@ -426,6 +548,11 @@
 			syncSlowdownUI(nextCfg);
 		});
 		localLexiconCb.addEventListener("change", () => setPref("useLocalLexicon", localLexiconCb.checked));
+		paperNotationCb.addEventListener("change", () => {
+			setPref("paperNotationEnabled", paperNotationCb.checked);
+			paperNotationLlmRow.style.display = paperNotationCb.checked ? "" : "none";
+		});
+		paperNotationLlmCb.addEventListener("change", () => setPref("paperNotationUseLlm", paperNotationLlmCb.checked));
 		autoJitCb.addEventListener("change", () => setPref("autoJit", autoJitCb.checked));
 		batchSizeIn.addEventListener("change", () => {
 			const v = Math.max(4, Math.min(48, parseInt(batchSizeIn.value, 10) || 28));
@@ -480,6 +607,51 @@
 			slowdownCapIn.value = String(v);
 			setPref("slowdownMaxSpeed", v);
 			syncSlowdownUI(getConfig());
+		});
+		pauseBlocksCb.addEventListener("change", () => {
+			setPref("pauseAroundBlocks", pauseBlocksCb.checked);
+			syncSlowdownUI(getConfig());
+		});
+		pauseMsIn.addEventListener("change", () => {
+			const v = Math.max(100, Math.min(1200, parseInt(pauseMsIn.value, 10) || 350));
+			pauseMsIn.value = String(v);
+			setPref("pauseAroundBlocksMs", v);
+		});
+
+		// Custom pronunciation dictionary listeners
+		pronAddBtn.addEventListener("click", () => {
+			pronEntries.push({ from: "", to: "", caseSensitive: false });
+			renderPronunciationList();
+			const inputs = pronListEl.querySelectorAll(".tfm-pron-row input[type='text']");
+			if (inputs.length >= 2) inputs[inputs.length - 2].focus();
+		});
+		const runPronTest = () => {
+			const cfg = getConfig();
+			const sample = (pronTestIn.value || "Every bi-Lipschitz map on a Lie group").trim();
+			const useBuiltins = api.formulas.shouldUseEnglishLexicon(cfg);
+			const customRules = cfg.customPronunciationRules || [];
+			const fixes = api.formulas.findProsePronunciationFixes(sample, customRules, useBuiltins);
+			let transformed = sample;
+			if (fixes.length) {
+				let out = "";
+				let cur = 0;
+				for (const f of fixes) {
+					out += sample.slice(cur, f.start) + f.spokenText;
+					cur = f.end;
+				}
+				transformed = out + sample.slice(cur);
+			}
+			pronTestOut.textContent = transformed === sample
+				? `Spoken: “${transformed}” (no rules matched)`
+				: `Spoken: “${transformed}”`;
+			speakPreview(transformed);
+		};
+		pronTestBtn.addEventListener("click", runPronTest);
+		pronTestIn.addEventListener("keydown", (ev) => {
+			if (ev.key === "Enter") {
+				ev.preventDefault();
+				runPronTest();
+			}
 		});
 
 		// Cache & lifetime token usage stats

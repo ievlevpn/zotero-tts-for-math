@@ -50,6 +50,9 @@ const PREF_DEFAULTS = {
 	includeTables: true,
 	includeImages: false,
 	useLocalLexicon: true,
+	paperNotationEnabled: true,
+	paperNotationUseLlm: false,
+	customPronunciationsJson: "[]",
 	autoJit: true,
 	batchSize: 28,
 	concurrency: 3,
@@ -62,6 +65,8 @@ const PREF_DEFAULTS = {
 	slowdownMode: "relative",
 	slowdownFactor: 0.75,
 	slowdownMaxSpeed: 1.25,
+	pauseAroundBlocks: false,
+	pauseAroundBlocksMs: 350,
 };
 
 let running = false;
@@ -78,6 +83,9 @@ const activeOverlays = new WeakMap();
 // Per-internalReader precomputed slowdown lookup index (pageIndex -> topBlock -> targets)
 const readerSlowdownIndex = new WeakMap();
 const speedSyncInProgress = new WeakSet();
+// Per-internalReader pending breathing-pause timer & last transition pos (for OpenReader)
+const activeBreathTimers = new WeakMap();
+const lastOpenReaderBreathPos = new WeakMap();
 // Per-sdt.structure cached formula discovery (keyed by `${includeDisplay}:${includeInline}:${includeTables}`)
 // so checking cache coverage on a 164-page book is instant and never disturbs an active overlay.
 const extractedFormulaCache = new WeakMap();
@@ -215,6 +223,13 @@ function getConfig() {
 	const shortBackend = presetObj ? presetObj.label.replace(/\s*\([^)]*\)/g, "") : protocol;
 	const providerLabel = model ? `${model} · ${shortBackend}` : `${shortBackend} (default)`;
 
+	const customPronunciations = mods?.parseCustomPronunciations
+		? mods.parseCustomPronunciations(String(getPref("customPronunciationsJson") || "[]"))
+		: [];
+	const customPronunciationRules = mods?.compileCustomPronunciationRules
+		? mods.compileCustomPronunciationRules(customPronunciations)
+		: [];
+
 	return {
 		enabled: !!getPref("enabled"),
 		providerSource: "independent",
@@ -238,6 +253,10 @@ function getConfig() {
 		includeTables: getPref("includeTables") !== false,
 		includeImages: getPref("includeImages") === true,
 		useLocalLexicon: getPref("useLocalLexicon") !== false,
+		paperNotationEnabled: getPref("paperNotationEnabled") !== false,
+		paperNotationUseLlm: getPref("paperNotationUseLlm") === true,
+		customPronunciations,
+		customPronunciationRules,
 		autoJit: getPref("autoJit") !== false,
 		batchSize: Math.max(4, Math.min(48, Number(getPref("batchSize")) || PREF_DEFAULTS.batchSize)),
 		concurrency: Math.max(1, Math.min(6, Number(getPref("concurrency")) || PREF_DEFAULTS.concurrency)),
@@ -252,6 +271,8 @@ function getConfig() {
 			: PREF_DEFAULTS.slowdownMode,
 		slowdownFactor: Math.max(0.4, Math.min(1.0, Number(getPref("slowdownFactor")) || PREF_DEFAULTS.slowdownFactor)),
 		slowdownMaxSpeed: Math.max(0.5, Math.min(3.0, Number(getPref("slowdownMaxSpeed")) || PREF_DEFAULTS.slowdownMaxSpeed)),
+		pauseAroundBlocks: getPref("pauseAroundBlocks") === true,
+		pauseAroundBlocksMs: Math.max(100, Math.min(1200, Math.round(Number(getPref("pauseAroundBlocksMs")) || PREF_DEFAULTS.pauseAroundBlocksMs))),
 	};
 }
 
@@ -606,7 +627,18 @@ function getStartPageForReadAloud(reader, internal) {
 
 // --- Overlay lifecycle on SDT ----------------------------------------------
 
+function clearBreathTimer(internal) {
+	if (!internal) return;
+	const tid = activeBreathTimers.get(internal);
+	if (tid) {
+		try { clearTimeout(tid); } catch {}
+		activeBreathTimers.delete(internal);
+	}
+	lastOpenReaderBreathPos.delete(internal);
+}
+
 function restoreOverlay(internal) {
+	clearBreathTimer(internal);
 	readerSlowdownIndex.delete(internal);
 	const handle = activeOverlays.get(internal);
 	if (!handle) return;
@@ -764,7 +796,11 @@ async function applyOverlayForReader(reader, internal, sdt) {
 	// Guard against concurrent overlay races across awaits
 	restoreOverlay(internal);
 	readerSlowdownIndex.set(internal, mods.buildSlowdownIndex(formulas, descriptions));
-	const findProseFixes = mods.shouldUseEnglishLexicon(cfg) ? mods.findProsePronunciationFixes : null;
+	const useEnglishBuiltins = mods.shouldUseEnglishLexicon(cfg);
+	const customRules = cfg.customPronunciationRules || [];
+	const findProseFixes = (useEnglishBuiltins || customRules.length)
+		? (text) => mods.findProsePronunciationFixes(text, customRules, useEnglishBuiltins)
+		: null;
 	const result = await mods.applyDescriptionsToSDTAsync(structure, formulas, descriptions, {
 		clone: (val) => cloneIntoReader(val, reader),
 		findProseFixes,
@@ -878,6 +914,78 @@ async function runWithConcurrency(items, limit, worker, signal) {
 	// response finishes persisting its batch to disk before we unwind on abort.
 	await Promise.allSettled(runners);
 	if (firstError) throw firstError;
+}
+
+// Load or build paper-level notation consistency table for `docKey`.
+// Runs a fast 0-token heuristic pass on the paper's intro/notation section by
+// default; optionally runs a single cheap text-only AI extraction pass once per PDF.
+async function ensurePaperNotation(docKey, sdt, cfg, options = {}) {
+	const saved = await cacheStore.getDocNotation(docKey);
+	if (!cfg.paperNotationEnabled && !options.forceLlm) {
+		return { auto: [], user: saved.user, llmExtracted: saved.llmExtracted };
+	}
+
+	let autoList = saved.auto;
+	let llmExtracted = saved.llmExtracted;
+	const structure = waive(sdt?.structure);
+
+	// 1. 0-token heuristic scan on first touch
+	if (structure && !autoList.length) {
+		const heur = mods.extractPaperNotationHeuristic(structure, 20);
+		if (heur.length) {
+			autoList = heur;
+			await cacheStore.setDocNotation(docKey, { auto: autoList });
+		}
+	}
+
+	// 2. Optional one-time text-only LLM extraction pass
+	const wantLlm = (options.forceLlm || cfg.paperNotationUseLlm) && (options.forceLlm || !llmExtracted);
+	if (structure && wantLlm && isProviderConfigured(cfg) && !options.signal?.aborted) {
+		const excerpt = mods.buildNotationExcerptFromSDT(structure, 3600);
+		if (excerpt.length >= 120) {
+			try {
+				const { systemPrompt, userPrompt } = mods.buildNotationExtractionPrompts(excerpt);
+				const res = await mods.callVisionModel({
+					protocol: cfg.protocol,
+					apiBase: cfg.apiBase,
+					apiKey: cfg.apiKey,
+					model: cfg.model,
+					cliPath: cfg.cliPath,
+					codexHome: cfg.codexHome,
+					cliRunner,
+					systemPrompt,
+					userPrompt,
+					imageDataUrls: [],
+					maxTokens: 640,
+					temperature: 0,
+					signal: options.signal,
+				});
+				if (res.usage) {
+					const stylesInfo = resolveStylesForConfig(cfg);
+					await cacheStore.recordCallUsage(docKey, stylesInfo.formulaStyle.styleHash, res.usage, {
+						styleLabel: stylesInfo.formulaStyle.label,
+						model: cfg.model,
+					});
+					if (options.runUsage) mods.addUsageTotals(options.runUsage, res.usage);
+				}
+				const aiEntries = mods.parseNotationExtractionJson(res.text, 18);
+				if (aiEntries.length) {
+					const seen = new Set(aiEntries.map((e) => e.symbol));
+					autoList = [
+						...aiEntries,
+						...autoList.filter((e) => !seen.has(e.symbol)),
+					].slice(0, 24);
+				}
+				llmExtracted = true;
+				await cacheStore.setDocNotation(docKey, { auto: autoList, llmExtracted: true });
+			} catch (e) {
+				if (e?.name === "AbortError") throw e;
+				Zotero.debug(`TTS for Math: optional AI notation extraction skipped - ${e}`);
+			}
+		}
+	}
+
+	return { auto: autoList, user: saved.user, llmExtracted };
 }
 
 function activeJobCoversPage(reader, pageIndex) {
@@ -1064,6 +1172,8 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	if (!renderDoc) throw new Error("No document available for offscreen canvas rendering.");
 
 	const visualIndex = force ? new Map() : await cacheStore.getVisualIndex(docKey, style.styleHash);
+	const runUsage = mods.createEmptyUsageTotals();
+	const paperNotation = await ensurePaperNotation(docKey, sdt, cfg, { signal, runUsage });
 	const systemPromptCache = new Map();
 	const getSystemPrompt = (hasTables, hasImages) => {
 		const k = `${hasTables ? 1 : 0}:${hasImages ? 1 : 0}`;
@@ -1083,7 +1193,6 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	let dedupedInRun = 0;
 	let callsDone = 0;
 	let callsTotalEst = Math.max(1, Math.ceil(pending.length / (cfg.batchSize * sheetsPerCall)));
-	const runUsage = mods.createEmptyUsageTotals();
 	const unknownSymbolsSeen = new Set();
 
 	const checkAborted = () => {
@@ -1213,7 +1322,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 				});
 
 				await runWithConcurrency(callPayloads, cfg.concurrency, async (call) => {
-					const glossary = mods.buildBatchNotationGlossary(visualIndex, call.manifestItems, 10);
+					const glossary = mods.buildBatchNotationGlossary(visualIndex, call.manifestItems, 12, paperNotation);
 					const userPrompt = mods.buildBatchUserPrompt(call.manifestItems, { glossary });
 					const expectedBadges = call.manifestItems.map((m) => m.badge);
 					const batchHasTables = call.manifestItems.some((m) => m.kind === "table");
@@ -1510,8 +1619,19 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 	})();
 }
 
-// Synchronously apply per-segment playback slowdown on the active Read Aloud /
-// OpenReader controller without mutating `mgr._speed` (user's saved reading speed).
+function findInternalByController(ctrl) {
+	try {
+		for (const r of Zotero.Reader._readers || []) {
+			const intr = waive(r?._internalReader);
+			if (waive(intr?._readAloudManager?._controller) === ctrl) return intr;
+		}
+	} catch {}
+	return null;
+}
+
+// Synchronously apply per-segment playback slowdown and optional breathing
+// pauses on the active Read Aloud / OpenReader controller without mutating
+// `mgr._speed` or `mgr._paused` (user's saved speed & toolbar Play/Pause state).
 function syncReadAloudSegmentSpeed(internal, mgr) {
 	if (!internal || !mgr?.active || speedSyncInProgress.has(internal)) return;
 	const ctrl = waive(mgr._controller);
@@ -1519,11 +1639,76 @@ function syncReadAloudSegmentSpeed(internal, mgr) {
 	const baseSpeed = Number(mgr._speed);
 	if (!Number.isFinite(baseSpeed) || baseSpeed <= 0) return;
 
+	if (mgr._paused) clearBreathTimer(internal);
+
+	// Lazily shadow `_scheduleSpeak` on native Zotero ReadAloudController so
+	// optional breathing pauses add exact silence between segments cleanly.
+	const schedProto = ownerProtoOf(ctrl, "_scheduleSpeak");
+	if (schedProto) {
+		shadowMethod(schedProto, "_scheduleSpeak", (original) => function (delay, ...rest) {
+			let nextDelay = Number(delay) || 0;
+			try {
+				if (running) {
+					const c = waive(this);
+					const segs = waive(c?._segments);
+					const pos = Number(c?._position);
+					if (segs && Number.isInteger(pos) && pos > 0) {
+						const ownerIntr = findInternalByController(c);
+						const slowIdx = ownerIntr && readerSlowdownIndex.get(ownerIntr);
+						if (slowIdx) {
+							const extra = mods.computeBreathingPauseMs(segs[pos - 1], segs[pos], slowIdx, getConfig(), { waive });
+							if (extra > 0) nextDelay += extra;
+						}
+					}
+				}
+			} catch {}
+			return Reflect.apply(original, this, [nextDelay, ...rest]);
+		});
+	}
+
 	speedSyncInProgress.add(internal);
 	try {
 		const cfg = getConfig();
 		const slowdownIndex = readerSlowdownIndex.get(internal);
 		const curCtrlSpeed = Number(ctrl.speed);
+		const activeSeg = waive(mgr.activeSegment);
+
+		if (activeSeg) {
+			lastOpenReaderBreathPos.delete(internal);
+		}
+
+		// Optional breathing pause for OpenReader (whose controller facade does
+		// not expose `_scheduleSpeak`): briefly pause the controller at segment
+		// end (`activeSeg === null`) without changing `mgr._paused`, then resume.
+		if (
+			!activeSeg
+			&& !schedProto
+			&& cfg.pauseAroundBlocks
+			&& slowdownIndex
+			&& !mgr._paused
+			&& !ctrl.paused
+		) {
+			const segs = waive(mgr.segments);
+			const pos = Number(ctrl.position);
+			if (segs && Number.isInteger(pos) && pos + 1 < segs.length && lastOpenReaderBreathPos.get(internal) !== pos) {
+				const extraMs = mods.computeBreathingPauseMs(segs[pos], segs[pos + 1], slowdownIndex, cfg, { waive });
+				if (extraMs > 0) {
+					lastOpenReaderBreathPos.set(internal, pos);
+					ctrl.paused = true;
+					const prevTid = activeBreathTimers.get(internal);
+					if (prevTid) { try { clearTimeout(prevTid); } catch {} }
+					const tid = setTimeout(() => {
+						activeBreathTimers.delete(internal);
+						try {
+							if (running && mgr.active && !mgr._paused && waive(mgr._controller) === ctrl && ctrl.paused) {
+								ctrl.paused = false;
+							}
+						} catch {}
+					}, extraMs);
+					activeBreathTimers.set(internal, tid);
+				}
+			}
+		}
 
 		if (!mods.hasAnySlowdownEnabled(cfg) || !slowdownIndex) {
 			if (Number.isFinite(curCtrlSpeed) && Math.abs(curCtrlSpeed - baseSpeed) > 1e-3) {
@@ -1532,7 +1717,6 @@ function syncReadAloudSegmentSpeed(internal, mgr) {
 			return;
 		}
 
-		const activeSeg = waive(mgr.activeSegment);
 		if (activeSeg) {
 			const kind = mods.classifySegmentForSlowdown(activeSeg, slowdownIndex, cfg, { waive });
 			const targetSpeed = mods.computeEffectivePlaybackSpeed(baseSpeed, kind, cfg);
@@ -2538,6 +2722,95 @@ async function togglePopover(reader, doc, anchorBtn) {
 		style: { display: "none", paddingTop: "8px", paddingBottom: "8px" },
 	}, [tokToggleBtn, tokDetailsEl]);
 
+	// --- Section 4b: Collapsible Paper Notation (this PDF) ---
+	let notationExpanded = false;
+	const notArrowEl = h(doc, "span", {
+		textContent: "▸",
+		style: { display: "inline-block", transition: "transform 140ms ease" },
+	});
+	const notSummaryValEl = h(doc, "span", {
+		className: "tfm-tabular",
+		style: { fontWeight: "500", color: "var(--tfm-fg)" },
+	});
+	const notToggleBtn = h(doc, "button", { type: "button", className: "tfm-tok-btn" }, [
+		h(doc, "span", { style: { display: "inline-flex", alignItems: "center", gap: "5px" } }, [notArrowEl, "Notation (this PDF)"]),
+		notSummaryValEl,
+	]);
+	const notAutoListEl = h(doc, "div", {
+		className: "tfm-muted",
+		style: { fontSize: "11px", lineHeight: "1.45" },
+	});
+	const notUserInput = h(doc, "textarea", {
+		rows: "2",
+		className: "tfm-input",
+		placeholder: "Custom paper notation (one per line):\nH = Hilbert space H\nħ = reduced Planck constant",
+		style: { width: "100%", resize: "vertical", fontSize: "11px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+	});
+	const notSaveBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-btn tfm-btn-primary",
+		textContent: "Save",
+		style: { fontSize: "11px", padding: "3px 9px" },
+	});
+	const notExtractAiBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-btn tfm-btn-ghost",
+		textContent: "Extract with AI",
+		title: "Run a one-time text-only AI scan of this paper's notation & preliminaries",
+		style: { fontSize: "11px", padding: "3px 8px" },
+	});
+	const notStatusEl = h(doc, "span", {
+		className: "tfm-muted",
+		style: { fontSize: "10.5px", marginLeft: "auto" },
+	});
+	const notBtnRow = h(doc, "div", {
+		style: { display: "flex", alignItems: "center", gap: "6px" },
+	}, [notSaveBtn, notExtractAiBtn, notStatusEl]);
+	const notDetailsEl = h(doc, "div", {
+		className: "tfm-tok-details",
+		style: { gap: "6px" },
+	}, [notAutoListEl, notUserInput, notBtnRow]);
+	notToggleBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		notationExpanded = !notationExpanded;
+		notDetailsEl.style.display = notationExpanded ? "flex" : "none";
+		notArrowEl.style.transform = notationExpanded ? "rotate(90deg)" : "";
+	});
+	notSaveBtn.addEventListener("click", async () => {
+		const docKey = await getDocKey(reader);
+		const userEntries = mods.parseNotationLines(notUserInput.value);
+		await cacheStore.setDocNotation(docKey, { user: userEntries });
+		notStatusEl.textContent = `Saved (${userEntries.length})`;
+		await refreshView();
+	});
+	notExtractAiBtn.addEventListener("click", async () => {
+		const cfg = getConfig();
+		if (!isProviderConfigured(cfg)) {
+			notStatusEl.textContent = "Configure AI provider first";
+			return;
+		}
+		notExtractAiBtn.disabled = true;
+		notStatusEl.textContent = "Scanning…";
+		try {
+			const intr = waive(reader?._internalReader);
+			const sdt = intr ? waive(await intr._loadSDT()) : null;
+			const docKey = await getDocKey(reader);
+			if (sdt?.structure) {
+				const res = await ensurePaperNotation(docKey, sdt, cfg, { forceLlm: true });
+				notStatusEl.textContent = `${res.auto.length} terms (AI)`;
+				await refreshView();
+			}
+		} catch (e) {
+			notStatusEl.textContent = String(e?.message || e).slice(0, 42);
+		} finally {
+			notExtractAiBtn.disabled = false;
+		}
+	});
+	const notationSec = h(doc, "div", {
+		className: "tfm-sec",
+		style: { paddingTop: "8px", paddingBottom: "8px" },
+	}, [notToggleBtn, notDetailsEl]);
+
 	// --- Section 5: Current Page Preview ---
 	const previewTitleEl = h(doc, "span", { textContent: "Page preview", style: { fontSize: "11.5px", fontWeight: "600" } });
 	const clearCacheBtn = h(doc, "button", {
@@ -2562,7 +2835,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 	const previewList = h(doc, "div", { className: "tfm-preview-list" });
 	const previewSec = h(doc, "div", { className: "tfm-sec" }, [previewHeader, previewList]);
 
-	panel.append(headerSec, configSec, actionSec, tokenSec, previewSec);
+	panel.append(headerSec, configSec, actionSec, tokenSec, notationSec, previewSec);
 	(doc.body || doc.documentElement).append(panel);
 
 	const onOutsideClick = (ev) => {
@@ -2588,6 +2861,51 @@ async function togglePopover(reader, doc, anchorBtn) {
 			doc.removeEventListener("keydown", onKeyDown, true);
 			panel.remove();
 		},
+	};
+
+	const auditionSpoken = (text) => {
+		const clean = String(text || "").trim();
+		if (!clean) return;
+		try {
+			const synth = win.speechSynthesis || Zotero.getMainWindow()?.speechSynthesis;
+			const Utt = win.SpeechSynthesisUtterance || Zotero.getMainWindow()?.SpeechSynthesisUtterance;
+			if (!synth || !Utt) return;
+			synth.cancel();
+			const utt = new Utt(clean);
+			const mgrVoice = waive(waive(reader?._internalReader)?._readAloudManager?._voice?.impl);
+			if (mgrVoice && mgrVoice.voiceURI) {
+				utt.voice = mgrVoice;
+			} else {
+				const voices = synth.getVoices ? synth.getVoices() : [];
+				const en = voices.find((v) => /^en[-_]/i.test(v.lang) && v.default)
+					|| voices.find((v) => /^en[-_]/i.test(v.lang));
+				if (en) utt.voice = en;
+			}
+			synth.speak(utt);
+		} catch {}
+	};
+
+	const renderNotationSection = (docNotation, cfg) => {
+		const autoList = cfg.paperNotationEnabled ? (docNotation?.auto || []) : [];
+		const userList = docNotation?.user || [];
+		const total = autoList.length + userList.length;
+		const aiTag = docNotation?.llmExtracted ? " · AI" : "";
+		notSummaryValEl.textContent = total > 0 ? `${total} term${total === 1 ? "" : "s"}${aiTag}` : (cfg.paperNotationEnabled ? "Auto" : "Off");
+		if (autoList.length) {
+			const preview = autoList.slice(0, 8).map((e) => `${e.symbol} → ${e.meaning}`).join(" · ");
+			const more = autoList.length > 8 ? ` (+${autoList.length - 8} more)` : "";
+			notAutoListEl.textContent = `Auto: ${preview}${more}`;
+			notAutoListEl.style.display = "block";
+		} else {
+			notAutoListEl.textContent = cfg.paperNotationEnabled
+				? "Auto-scan runs on enhance (0 tokens), or add overrides below."
+				: "Auto-scan is off in Settings; custom overrides below still apply.";
+			notAutoListEl.style.display = "block";
+		}
+		if (doc.activeElement !== notUserInput) {
+			notUserInput.value = mods.formatNotationLines(userList);
+		}
+		notExtractAiBtn.textContent = docNotation?.llmExtracted ? "Re-extract AI" : "Extract with AI";
 	};
 
 	const renderTokenSection = (docUsage, cachedCount) => {
@@ -2650,6 +2968,14 @@ async function togglePopover(reader, doc, anchorBtn) {
 			const stylesInfo = resolveStylesForConfig(cfg);
 			const cachedRecords = await loadCachedRecordsForItems(docKey, allFormulas, stylesInfo);
 			const docUsage = await loadCombinedStyleUsage(docKey, stylesInfo, cfg);
+			const docNotation = await cacheStore.getDocNotation(docKey);
+			if (cfg.paperNotationEnabled && !docNotation.auto.length && sdt?.structure) {
+				const heur = mods.extractPaperNotationHeuristic(sdt.structure, 20);
+				if (heur.length) {
+					docNotation.auto = heur;
+					await cacheStore.setDocNotation(docKey, { auto: heur });
+				}
+			}
 			tableStyleRow.style.display = cfg.includeTables ? "" : "none";
 			imageStyleRow.style.display = cfg.includeImages ? "" : "none";
 			selectedStyleId = cfg.stylePreset;
@@ -2707,6 +3033,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 			onPillLabel.textContent = cfg.enabled ? "On" : "Paused";
 			renderModelMenu();
 			renderTokenSection(docUsage, cachedCount);
+			renderNotationSection(docNotation, cfg);
 
 			if (!isProviderConfigured(cfg)) {
 				errorEl.textContent = "AI provider not configured — pick a model above or open Settings…";
@@ -2741,6 +3068,16 @@ async function togglePopover(reader, doc, anchorBtn) {
 				}, [badge, f.rawText]);
 
 				const singleRegenEst = computeEstimateLine([f], { force: true, skipLocalLexicon: true });
+				const playItemBtn = spoken ? h(doc, "button", {
+					type: "button",
+					className: "tfm-icon-btn",
+					textContent: "▶",
+					title: "Audition spoken text",
+					onClick: (ev) => {
+						ev.stopPropagation();
+						auditionSpoken(spoken);
+					},
+				}) : null;
 				const regenItemBtn = h(doc, "button", {
 					type: "button",
 					className: "tfm-icon-btn",
@@ -2758,7 +3095,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 				bindHoverEstimate(regenItemBtn, () => `Regenerate item: ${singleRegenEst}`);
 				const cardTop = h(doc, "div", {
 					style: { display: "flex", alignItems: "center", gap: "4px", minWidth: "0" },
-				}, [rawTextSpan, regenItemBtn]);
+				}, [rawTextSpan, playItemBtn, regenItemBtn]);
 
 				const sourceHint = !rec
 					? "Click to enter spoken description"

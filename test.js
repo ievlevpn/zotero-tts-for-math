@@ -2025,6 +2025,191 @@ test("playback slowdown classifies display, table, figure, and formula-heavy sen
 	assert.equal(formulas.computeEffectivePlaybackSpeed(0.6, "display", { slowdownMode: "relative", slowdownFactor: 0.5 }), 0.5);
 });
 
+test("accented hyphenated compounds (β-Hölder, β−Hölder, β -Hölder, β-H¨older) avoid minus speech and Lipschitz -> Lipshitz", () => {
+	// Prose pronunciation fix for Lipschitz / bi-Lipschitz / Lipschitzian
+	assert.equal(
+		lexicon.applyProsePronunciationsToText("Every bi-Lipschitz map is Lipschitz and Lipschitzian."),
+		"Every bi-Lipshitz map is Lipshitz and Lipshitzian."
+	);
+
+	// 1. Direct hyphenated β-Hölder must NOT split `Hölder` into `H` + `ö` + `lder` (which turned `-` into minus)
+	for (const sample of [
+		"The function is β-Hölder continuous.",
+		"The function is β -Hölder continuous.",
+		"The function is β−Hölder continuous.",
+		"The function is β −Hölder continuous.",
+		"The function is β-H\u006f\u0308lder continuous.",
+		"The function is β-H¨older continuous.",
+	]) {
+		const block = {
+			type: "paragraph",
+			content: [makeTextNode(sample, null, 0, 72, 600)],
+		};
+		const found = formulas.detectInlineFormulasInBlock(block, [0]);
+		assert.equal(found.length, 1, `Expected 1 inline formula for "${sample}", got ${JSON.stringify(found.map((f) => f.rawText))}`);
+		assert.equal(found[0].rawText, "β", `Expected rawText "β" for "${sample}", got "${found[0].rawText}"`);
+
+		const struct = { content: [block] };
+		const applied = formulas.applyDescriptionsToSDT(struct, found, { [found[0].key]: "beta" }, {
+			findProseFixes: lexicon.findProsePronunciationFixes,
+		});
+		const spoken = struct.content[0].content.map((n) => n.text).join("");
+		assert.ok(
+			spoken.includes("beta-H") && !spoken.includes("beta -") && !spoken.includes("beta −") && !spoken.includes("beta−"),
+			`Expected clean compound hyphen for "${sample}", got "${spoken}"`
+		);
+		applied.restore();
+	}
+
+	// 2. β-Lipschitz combines inline formula replacement and prose pronunciation seamlessly
+	const lipBlock = {
+		type: "paragraph",
+		content: [makeTextNode("Assume f is β-Lipschitz on Ω.", null, 0, 72, 580)],
+	};
+	const lipFound = formulas.detectInlineFormulasInBlock(lipBlock, [0]);
+	const lipStruct = { content: [lipBlock] };
+	const lipDescs = {};
+	for (const f of lipFound) lipDescs[f.key] = lexicon.trySpeakSimpleFormula(f)?.spokenText || f.rawText;
+	const lipApplied = formulas.applyDescriptionsToSDT(lipStruct, lipFound, lipDescs, {
+		findProseFixes: lexicon.findProsePronunciationFixes,
+	});
+	const lipSpoken = lipStruct.content[0].content.map((n) => n.text).join("");
+	assert.ok(lipSpoken.includes("beta-Lipshitz"), `Expected "beta-Lipshitz", got "${lipSpoken}"`);
+	lipApplied.restore();
+});
+
+test("custom pronunciation dictionary overrides built-ins, handles symbols/accents, and respects non-English mode", () => {
+	const raw = JSON.stringify([
+		{ from: "Kähler", to: "Kayler", caseSensitive: false },
+		{ from: "Planck constant", to: "Plahnk constant", caseSensitive: false },
+		{ from: "Planck", to: "Plahnk", caseSensitive: false },
+		{ from: "Euler", to: "Oy-ler", caseSensitive: true },
+		{ from: "ℏ", to: "H-bar", caseSensitive: false },
+	]);
+	const parsed = lexicon.parseCustomPronunciations(raw);
+	assert.equal(parsed.length, 5);
+	const compiled = lexicon.compileCustomPronunciationRules(parsed);
+
+	// Custom rules override built-ins (`Euler` -> `Oy-ler` instead of `Oiler`), handle accents and symbols
+	const out = lexicon.applyProsePronunciationsToText(
+		"On a Kähler manifold, Euler used the Planck constant ℏ and Lie groups.",
+		compiled
+	);
+	assert.equal(out, "On a Kayler manifold, Oy-ler used the Plahnk constant H-bar and Lee groups.");
+
+	// Case-sensitive rule does not fire on lowercase `euler`
+	assert.equal(
+		lexicon.findProsePronunciationFixes("euler", compiled, false).length,
+		0
+	);
+
+	// Non-English mode (includeBuiltins=false) applies ONLY custom rules, not English built-ins (`Lie`, `iff`)
+	const repairedDe = lexicon.inspectAndRepairSpoken("Kähler iff Lie group", "", {
+		extraInstructions: "Speak in German",
+		customPronunciationRules: compiled,
+	});
+	assert.equal(repairedDe.text, "Kayler iff Lie group");
+
+	// Reduced Planck constant U+0127 (`ħ`) is detected as math Unicode and spoken cleanly
+	assert.equal(formulas.isMathUnicodeCode(0x0127), true);
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", rawText: "ħ", styledText: "ħ" })?.spokenText, "aitch bar");
+});
+
+test("computeBreathingPauseMs inserts silence entering/leaving display, table, and figure blocks without pausing inside one block", () => {
+	const mkSeg = (pageIndex, posStart, text) => ({
+		sourcePosition: { pageIndex },
+		position: { start: posStart },
+		text,
+	});
+	const idx = formulas.buildSlowdownIndex([
+		{ key: "d1", kind: "display", pageIndex: 0, blockRef: [1], rawText: "E = mc^2" },
+		{ key: "t1", kind: "table", pageIndex: 0, blockRef: [3], rawText: "Row 1 Row 2" },
+		{ key: "g1", kind: "image", pageIndex: 0, blockRef: [5], rawText: "[Figure]" },
+	], {});
+	const proseA = mkSeg(0, [0, 0], "Intro sentence.");
+	const proseB = mkSeg(0, [0, 1], "Second intro sentence.");
+	const eqSeg = mkSeg(0, [1, 0], "E equals m c squared");
+	const proseAfterEq = mkSeg(0, [2, 0], "Where c is the speed of light.");
+	const tblSeg1 = mkSeg(0, [3, 0], "Table row 1");
+	const tblSeg2 = mkSeg(0, [3, 1], "Table row 2");
+	const figSeg = mkSeg(0, [5, 0], "Figure showing convergence.");
+
+	const onCfg = { enabled: true, includeImages: true, pauseAroundBlocks: true, pauseAroundBlocksMs: 350 };
+	const offCfg = { enabled: true, includeImages: true, pauseAroundBlocks: false, pauseAroundBlocksMs: 350 };
+
+	assert.equal(formulas.computeBreathingPauseMs(proseA, eqSeg, idx, offCfg), 0);
+	assert.equal(formulas.computeBreathingPauseMs(proseA, proseB, idx, onCfg), 0);
+	assert.equal(formulas.computeBreathingPauseMs(proseA, eqSeg, idx, onCfg), 350, "pause before display equation");
+	assert.equal(formulas.computeBreathingPauseMs(eqSeg, proseAfterEq, idx, onCfg), 350, "pause after display equation");
+	assert.equal(formulas.computeBreathingPauseMs(proseAfterEq, tblSeg1, idx, onCfg), 350, "pause before table");
+	assert.equal(formulas.computeBreathingPauseMs(tblSeg1, tblSeg2, idx, onCfg), 0, "no pause between segments of same table");
+	assert.equal(formulas.computeBreathingPauseMs(proseAfterEq, figSeg, idx, onCfg), 350, "pause before figure when images enabled");
+	assert.equal(formulas.computeBreathingPauseMs(proseAfterEq, figSeg, idx, { ...onCfg, includeImages: false }), 0, "no pause for figure when images disabled");
+});
+
+test("paper-level notation heuristic, optional LLM parsing, glossary merge, and cache persistence work together", async () => {
+	const structure = {
+		content: [
+			{ type: "heading", content: [{ text: "1. Introduction and Notation" }] },
+			{ type: "paragraph", content: [{ text: "Throughout this paper, we denote by H the separable Hilbert space and let F denote the Fourier transform." }] },
+			{ type: "paragraph", content: [{ text: "We write C^β for the beta-Hölder space, where Ω is a bounded smooth domain." }] },
+		],
+	};
+
+	const heur = styles.extractPaperNotationHeuristic(structure, 20);
+	const bySym = Object.fromEntries(heur.map((e) => [e.symbol, e.meaning]));
+	assert.ok(bySym["H"] && /Hilbert space/i.test(bySym["H"]), `Expected H -> Hilbert space, got ${JSON.stringify(bySym)}`);
+	assert.ok(bySym["F"] && /Fourier transform/i.test(bySym["F"]), `Expected F -> Fourier transform, got ${JSON.stringify(bySym)}`);
+	assert.ok(bySym["C^β"] && /Hölder space/i.test(bySym["C^β"]), `Expected C^β -> Hölder space, got ${JSON.stringify(bySym)}`);
+	assert.ok(bySym["Ω"] && /bounded smooth domain/i.test(bySym["Ω"]), `Expected Ω -> bounded smooth domain, got ${JSON.stringify(bySym)}`);
+
+	// Excerpt + LLM prompt & JSON parser
+	const excerpt = styles.buildNotationExcerptFromSDT(structure, 1000);
+	assert.ok(excerpt.includes("Fourier transform"));
+	const prompts = styles.buildNotationExtractionPrompts(excerpt);
+	assert.ok(prompts.systemPrompt.includes("JSON"));
+	const aiParsed = styles.parseNotationExtractionJson('```json\n{"F": "the Fourier transform", "H": "Hilbert space H"}\n```');
+	assert.equal(aiParsed.length, 2);
+	assert.equal(aiParsed[0].source, "llm");
+
+	// User notation lines round-trip
+	const userParsed = styles.parseNotationLines("ħ = reduced Planck constant\n# comment\nH: complex Hilbert space");
+	assert.equal(userParsed.length, 2);
+	assert.equal(styles.formatNotationLines(userParsed), "ħ = reduced Planck constant\nH = complex Hilbert space");
+
+	// Glossary merge prioritizes user overrides > paper auto/LLM > visualIndex
+	const glossary = styles.buildBatchNotationGlossary(
+		new Map([["L^2\u00008:aaaa", "ell two"]]),
+		[{ badge: "F1", kind: "display", rawText: "F(u) ∈ L^2(Ω)", context: "on H" }],
+		10,
+		{ auto: heur, user: userParsed }
+	);
+	const gMap = Object.fromEntries(glossary.map((g) => [g.symbol, g.spoken]));
+	assert.equal(gMap["H"], "complex Hilbert space", "user override must beat heuristic");
+	assert.equal(gMap["ħ"], "reduced Planck constant", "small user override list included for mangled glyphs");
+	assert.ok(/Fourier transform/i.test(gMap["F"]));
+	assert.equal(gMap["L^2"], "ell two");
+
+	// Cache store persists per-document notation cleanly
+	const disk = new Map();
+	const store = cache.createCacheStore({
+		dir: "/not-test",
+		joinPath: (a, b) => `${a}/${b}`,
+		ensureDir: async () => {},
+		readText: async (p) => disk.get(p) ?? null,
+		writeText: async (p, text) => { disk.set(p, text); },
+		removeFile: async (p) => { disk.delete(p); },
+		listFiles: async () => [],
+	});
+	await store.setDocNotation("docA", { auto: aiParsed, user: userParsed, llmExtracted: true });
+	await store.flush("docA");
+	store.evictMemory("docA");
+	const reloaded = await store.getDocNotation("docA");
+	assert.equal(reloaded.llmExtracted, true);
+	assert.equal(reloaded.auto.length, 2);
+	assert.equal(reloaded.user.length, 2);
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {

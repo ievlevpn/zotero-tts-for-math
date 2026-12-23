@@ -101,6 +101,8 @@
 			<html:label class="tfm-check"><html:input id="tfm-include-tables" type="checkbox"/> Enhance tables (narrate tables cleanly instead of garbled cells; keep "Skip PDF tables" off in OpenReader)</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-include-images" type="checkbox"/> Enhance figures &amp; images (optional, off by default — describes charts and diagrams; uses more vision tokens)</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-local-lexicon" type="checkbox"/> Use local math lexicon for simple inline symbols (0 tokens, consistent English phonetics)</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-paper-notation-enabled" type="checkbox"/> Keep paper-level notation consistent across batches (0-token auto-scan of paper definitions)</html:label>
+			<html:label id="tfm-paper-notation-llm-row" class="tfm-check tfm-indent-check"><html:input id="tfm-paper-notation-llm" type="checkbox"/> Also run a one-time AI notation extraction pass per PDF (small text-only call)</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-auto-jit" type="checkbox"/> Auto-enhance uncached pages just-in-time during Read Aloud</html:label>
 		</html:div>
 
@@ -120,7 +122,7 @@
 	</groupbox>
 
 	<groupbox>
-		<html:h2>Playback Slowdown</html:h2>
+		<html:h2>Playback Slowdown &amp; Pauses</html:h2>
 		<html:p class="tfm-hint">Temporarily lower Read Aloud / OpenReader speed on selected segments without changing your saved reading speed.</html:p>
 
 		<html:div class="tfm-sublabel">Slow down for</html:div>
@@ -142,6 +144,28 @@
 			<html:input id="tfm-slowdown-cap" type="number" min="0.5" max="3.0" step="0.05"/>
 		</html:div>
 		<html:p id="tfm-slowdown-hint" class="tfm-hint"></html:p>
+
+		<html:div class="tfm-checks" style="margin-top: 10px;">
+			<html:label class="tfm-check"><html:input id="tfm-pause-around-blocks" type="checkbox"/> Add brief breathing pause before and after display equations, tables, and figures</html:label>
+		</html:div>
+		<html:div id="tfm-pause-ms-row" class="tfm-grid tfm-compact-grid" style="margin-top: 6px;">
+			<html:label for="tfm-pause-ms">Breathing pause duration (ms)</html:label>
+			<html:input id="tfm-pause-ms" type="number" min="100" max="1200" step="50"/>
+		</html:div>
+	</groupbox>
+
+	<groupbox>
+		<html:h2>Custom Pronunciations</html:h2>
+		<html:p class="tfm-hint">Override how any word, name, or symbol is read aloud in both prose and formulas. Custom rules run before built-in rules (such as Lie → Lee, Lipschitz → Lipshitz).</html:p>
+		<html:div id="tfm-pron-list" class="tfm-pron-list"></html:div>
+		<html:div class="tfm-actions">
+			<html:button id="tfm-pron-add" type="button" class="tfm-small-btn">+ Add pronunciation</html:button>
+		</html:div>
+		<html:div class="tfm-inline" style="margin-top: 10px;">
+			<html:input id="tfm-pron-test-in" type="text" placeholder="Test phrase, e.g. Every bi-Lipschitz map on a Lie group"/>
+			<html:button id="tfm-pron-test-btn" type="button" class="tfm-small-btn">▶ Test</html:button>
+		</html:div>
+		<html:p id="tfm-pron-test-out" class="tfm-hint" style="margin-top: 4px;"></html:p>
 	</groupbox>
 
 	<groupbox>
