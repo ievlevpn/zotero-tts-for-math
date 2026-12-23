@@ -112,6 +112,13 @@ const BLACKBOARD_SPOKEN = {
 	"𝕊": "ess",
 	"ℓ": "little ell",
 	"ℵ": "aleph",
+	"א": "aleph",
+	"ℶ": "beth",
+	"ב": "beth",
+	"ℷ": "gimel",
+	"ג": "gimel",
+	"ℸ": "daleth",
+	"ד": "daleth",
 	"ℏ": "aitch bar",
 	"∞": "infinity",
 	"∅": "the empty set",
@@ -216,7 +223,18 @@ const WHOLE_EXPRESSIONS = {
 	"sl(2,ℂ)": "ess ell two see",
 	"2ℵ0": "two to the aleph null",
 	"2^ℵ0": "two to the aleph null",
+	"2^ℵ_0": "two to the aleph null",
+	"2א0": "two to the aleph null",
+	"2^א0": "two to the aleph null",
+	"2^א_0": "two to the aleph null",
 	"ℵ0": "aleph null",
+	"ℵ_0": "aleph null",
+	"ℵ1": "aleph one",
+	"ℵ_1": "aleph one",
+	"א0": "aleph null",
+	"א_0": "aleph null",
+	"א1": "aleph one",
+	"א_1": "aleph one",
 	"n→∞": "en goes to infinity",
 	"k→∞": "kay goes to infinity",
 	"t→∞": "tee goes to infinity",
@@ -246,7 +264,9 @@ const RELATION_SPOKEN = {
 	"<": "is less than",
 	">": "is greater than",
 	"≤": "is at most",
+	"⩽": "is at most",
 	"≥": "is at least",
+	"⩾": "is at least",
 	"≈": "is approximately",
 	"≡": "is identically",
 	"≅": "is isomorphic to",
@@ -411,6 +431,14 @@ function speakSimpleTerm(termRaw) {
 		if (base) return `${base} ${primeMatch[2] === "*" ? "star" : "prime"}`;
 	}
 
+	// Cardinal symbols with subscript (`ℵ_0`, `ℵ_1`, `ℵ_α`, `א_1`, `ℶ_2`)
+	const cardinalMatch = norm.match(/^([ℵℶℷℸאבגד])_?([0-9A-Za-z\u0370-\u03ff])$/);
+	if (cardinalMatch) {
+		const base = BLACKBOARD_SPOKEN[cardinalMatch[1]];
+		const sub = cardinalMatch[2] === "0" ? "null" : speakAtom(cardinalMatch[2]);
+		if (base && sub) return `${base} ${sub}`;
+	}
+
 	// Single-atom subscript: `x_n`, `x_0`, `α_k` (and comma pair `a_i,j`)
 	const subMatch = norm.match(/^([A-Za-z\u0370-\u03ff])_([A-Za-z0-9\u0370-\u03ff])(?:,([A-Za-z0-9\u0370-\u03ff]))?$/);
 	if (subMatch) {
@@ -526,16 +554,16 @@ function trySpeakSimpleFormula(formula, options = {}) {
 		return null;
 	}
 
-	// 3. Simple single term (`x_n`, `x^2`, `f(x)`, `L^2(Ω)`, `f'`, `A^⊤`, `f^-1`, `10^-3`)
-	if (!/[=≠<>≤≥≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔+\-−–×·⋅±∓∘∪∩⊕⊗\/]/.test(compact.replace(/\^[\-−][A-Za-z0-9\u0370-\u03ff]+/g, ""))) {
+	// 3. Simple single term (`x_n`, `x^2`, `f(x)`, `L^2(Ω)`, `f'`, `A^⊤`, `f^-1`, `10^-3`, `ℵ_1`)
+	if (!/[=≠<>≤≥⩽⩾≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔+\-−–×·⋅±∓∘∪∩⊕⊗\/]/.test(compact.replace(/\^[\-−][A-Za-z0-9\u0370-\u03ff]+/g, ""))) {
 		const term = speakSimpleTerm(compact);
 		if (term) {
 			return { spokenText: applyPauseAfter(term, formula.context), rule: "simple-term" };
 		}
 	}
 
-	// 4. Simple binary relation between two clean terms (`x_n → x`, `n ≥ 1`, `p < 0.05`, `R^2 = 0.94`, `x = -1`)
-	const relMatch = normRaw.match(/^([^\s=≠<>≤≥≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔]+)\s*([=≠<>≤≥≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔])\s*([^\s=≠<>≤≥≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔]+)$/);
+	// 4. Simple binary relation between two clean terms (`x_n → x`, `n ≥ 1`, `κ > ℵ_1`, `p < 0.05`, `R^2 = 0.94`, `x = -1`)
+	const relMatch = normRaw.match(/^([^\s=≠<>≤≥⩽⩾≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔]+)\s*([=≠<>≤≥⩽⩾≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔])\s*([^\s=≠<>≤≥⩽⩾≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔]+)$/);
 	if (relMatch) {
 		const [, lhsRaw, op, rhsRaw] = relMatch;
 		const opSpoken = RELATION_SPOKEN[op];
@@ -644,7 +672,8 @@ const LATEX_REPAIR_MAP = {
 	Gamma: "capital gamma", Delta: "capital delta", Theta: "capital theta",
 	Lambda: "capital lambda", Xi: "capital ksee", Pi: "capital pie",
 	Sigma: "capital sigma", Phi: "capital fie", Psi: "capital sigh", Omega: "capital omega",
-	leq: "is at most", le: "is at most", geq: "is at least", ge: "is at least",
+	leq: "is at most", le: "is at most", leqslant: "is at most", geq: "is at least", ge: "is at least", geqslant: "is at least",
+	aleph: "aleph", beth: "beth",
 	neq: "is not", ne: "is not", approx: "is approximately", equiv: "is identically",
 	cong: "is isomorphic to", sim: "is equivalent to", in: "in", notin: "not in",
 	subset: "is contained in", subseteq: "is contained in",

@@ -1217,6 +1217,345 @@ test("extractFormulasFromSDTAsync and applyDescriptionsToSDTAsync match sync out
 	assert.equal(structure.content[0].content[0].text, "E = mc²");
 });
 
+test("hyphenated math compounds avoid detached minus speech across ASCII, kerning-space, and Unicode minus", () => {
+	const checkCase = (nodes, expectedText, expectedRaw = ["θ"]) => {
+		const block = { type: "paragraph", flowClass: "body", content: nodes };
+		const found = formulas.detectInlineFormulasInBlock(block, [0]);
+		assert.deepEqual(found.map((f) => f.rawText), expectedRaw);
+		const reps = found.map((f) => ({
+			start: f.start,
+			end: f.end,
+			spokenText: lexicon.trySpeakSimpleFormula(f)?.spokenText || "SPOKEN",
+			pageRects: f.pageRects,
+		}));
+		const replaced = formulas.buildInlineReplacedNodes(block, reps);
+		assert.equal(replaced.map((n) => n.text).join(""), expectedText);
+		for (const node of replaced) {
+			if (node.anchor?.textMap) {
+				const nonWs = node.text.replace(/\s+/g, "").length;
+				const runCount = formulas.buildRunData(formulas.parseTextMap(node.anchor.textMap)).length;
+				assert.equal(runCount, nonWs, `textMap mismatch on "${node.text}"`);
+			}
+		}
+	};
+
+	// Standard ASCII hyphen (`i.e., θ-differentiable,`)
+	checkCase([
+		makeTextNode("i.e., ", null, 0, 72, 600),
+		makeTextNode("θ", { italic: true }, 0, 102, 600),
+		makeTextNode("-differentiable,", null, 0, 110, 600),
+	], "i.e., theta-differentiable,");
+
+	// Stray PDF italic-kerning space before compound hyphen (`i.e., θ -differentiable,`)
+	checkCase([
+		makeTextNode("i.e., ", null, 0, 72, 600),
+		makeTextNode("θ", { italic: true }, 0, 102, 600),
+		makeTextNode(" -differentiable,", null, 0, 112, 600),
+	], "i.e., theta-differentiable,");
+
+	// Unicode minus U+2212 used as compound hyphen (`i.e., θ−differentiable,`)
+	checkCase([
+		makeTextNode("i.e., ", null, 0, 72, 600),
+		makeTextNode("θ", { italic: true }, 0, 102, 600),
+		makeTextNode("−differentiable,", null, 0, 110, 600),
+	], "i.e., theta-differentiable,");
+
+	// Left-hyphenated prefix (`a non-θ term`) and superscript compound (`L^2-norm`)
+	checkCase([
+		makeTextNode("a non-", null, 0, 72, 600),
+		makeTextNode("θ", { italic: true }, 0, 108, 600),
+		makeTextNode(" term", null, 0, 116, 600),
+	], "a non-theta term");
+
+	checkCase([
+		makeTextNode("the ", null, 0, 72, 600),
+		makeTextNode("L", { italic: true }, 0, 96, 600),
+		makeTextNode("2", { sup: true }, 0, 102, 605),
+		makeTextNode("-norm", null, 0, 108, 600),
+	], "the ell two-norm", ["L2"]);
+
+	// Real Unicode minus subtraction (`x − y` and `x−sin(x)`) must still be detected as math
+	const subBlock = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [makeTextNode("Compute x − y and x−sin(x).", null, 0, 72, 600)],
+	};
+	const subFound = formulas.detectInlineFormulasInBlock(subBlock, [0]);
+	assert.deepEqual(subFound.map((f) => f.rawText), ["x − y", "x−sin(x)"]);
+
+	// JIT segment hot-update handles kerning space and Unicode minus compounds cleanly
+	assert.equal(
+		formulas.replaceInlineInSegmentText("i.e., θ -differentiable,", "θ", "theta", "i.e., [F] -differentiable,"),
+		"i.e., theta-differentiable,"
+	);
+	assert.equal(
+		formulas.replaceInlineInSegmentText("i.e., θ−differentiable,", "θ", "theta", "i.e., [F]−differentiable,"),
+		"i.e., theta-differentiable,"
+	);
+});
+
+test("Read Aloud overlay unmasks parenthesized internal cross-refs like (2.1) while keeping citations/footnotes elided", async () => {
+	const structure = {
+		content: [
+			{
+				type: "math",
+				flowClass: "body",
+				anchor: { pageRects: [[0, 150, 700, 400, 725]] },
+				content: [makeTextNode("x + y = 1 (2.1)", null, 0, 150, 705)],
+			},
+			{
+				type: "heading",
+				flowClass: "body",
+				content: [makeTextNode("Theorem 2.1", null, 0, 72, 660)],
+			},
+			{
+				// Block with NO formulas: `(2.1)` and `(Theorem 2.1)` must still be unmasked,
+				// while citations `[1]`, `(Smith, 2020)`, `(Jones)`, footnote `(3)`, and sup `1` stay masked.
+				type: "paragraph",
+				flowClass: "body",
+				content: [
+					makeTextNode("we have from (", null, 0, 72, 620),
+					makeTextNode("2.1", null, 0, 140, 620, { refs: [[0]] }),
+					makeTextNode(") and (", null, 0, 160, 620),
+					makeTextNode("Theorem 2.1", null, 0, 195, 620, { refs: [[1]] }),
+					makeTextNode(") the relationship [", null, 0, 260, 620),
+					makeTextNode("1", null, 0, 360, 620, { refs: [[6]] }),
+					makeTextNode("] (", null, 0, 368, 620),
+					makeTextNode("Smith, 2020", null, 0, 380, 620, { refs: [[6]] }),
+					makeTextNode(") (", null, 0, 448, 620),
+					makeTextNode("Jones", null, 0, 460, 620, { refs: [[7]] }),
+					makeTextNode(") (", null, 0, 495, 620),
+					makeTextNode("3", null, 0, 506, 620, { refs: [[4]] }),
+					makeTextNode(")", null, 0, 514, 620),
+					makeTextNode("1", { sup: true }, 0, 520, 625, { refs: [[0]] }),
+					makeTextNode(".", null, 0, 526, 620),
+				],
+			},
+			{
+				// Block with BOTH an inline formula AND an equation ref `(2.1)`
+				type: "paragraph",
+				flowClass: "body",
+				content: [
+					makeTextNode("Since ", null, 0, 72, 580),
+					makeTextNode("θ", { italic: true }, 0, 108, 580),
+					makeTextNode("-differentiable, (", null, 0, 116, 580),
+					makeTextNode("2.1", null, 0, 210, 580, { refs: [[0]] }),
+					makeTextNode(") holds.", null, 0, 230, 580),
+				],
+			},
+			{
+				type: "note",
+				flowClass: "body",
+				content: [makeTextNode("3. A footnote explaining details.", null, 0, 72, 120)],
+			},
+			{
+				type: "heading",
+				flowClass: "body",
+				content: [makeTextNode("References", null, 1, 72, 720)],
+			},
+			{
+				type: "paragraph",
+				flowClass: "body",
+				reference: true,
+				content: [makeTextNode("[1] Smith (2020). Paper title.", null, 1, 72, 690)],
+			},
+			{
+				// Unmarked bibliography entry after References heading
+				type: "paragraph",
+				flowClass: "body",
+				content: [makeTextNode("Jones. Another paper.", null, 1, 72, 660)],
+			},
+		],
+	};
+
+	const origP2 = structure.content[2].content;
+	const origP3 = structure.content[3].content;
+
+	// Case 1: Even with empty descriptions map, non-citation parenthesized refs are unmasked
+	const appliedEmpty = await formulas.applyDescriptionsToSDTAsync(structure, [], {});
+	assert.equal(appliedEmpty.totalApplied, 0);
+	assert.equal(appliedEmpty.unmaskedRefs, 3, "should unmask (2.1), (Theorem 2.1), and (2.1) in block 3");
+
+	const p2 = structure.content[2].content;
+	assert.equal(p2[1].refs, undefined, "(2.1) must have refs omitted so Zotero does not elide it");
+	assert.equal(p2[3].refs, undefined, "(Theorem 2.1) must have refs omitted");
+	assert.ok(p2[1].anchor?.textMap, "(2.1) must keep its textMap for word highlighting");
+	assert.deepEqual(p2[5].refs, [[6]], "[1] bracket citation must keep refs");
+	assert.deepEqual(p2[7].refs, [[6]], "(Smith, 2020) bibliography citation must keep refs");
+	assert.deepEqual(p2[9].refs, [[7]], "(Jones) pointing after References heading must keep refs");
+	assert.deepEqual(p2[11].refs, [[4]], "(3) pointing to note block must keep refs");
+	assert.deepEqual(p2[13].refs, [[0]], "superscript ref marker must keep refs");
+
+	appliedEmpty.restore();
+	assert.equal(structure.content[2].content, origP2);
+	assert.equal(structure.content[3].content, origP3);
+	assert.deepEqual(structure.content[2].content[1].refs, [[0]], "restore() must bring back original refs");
+
+	// Case 2: Combined inline formula + equation ref `(2.1)` in the same paragraph
+	const found = formulas.extractFormulasFromSDT(structure);
+	const thetaF = found.find((f) => f.kind === "inline" && f.rawText === "θ");
+	assert.ok(thetaF);
+	const appliedMixed = formulas.applyDescriptionsToSDT(structure, found, { [thetaF.key]: "theta" });
+	assert.equal(appliedMixed.inlineApplied, 1);
+	assert.equal(appliedMixed.unmaskedRefs, 3);
+	assert.equal(formulas.getBlockFullText(structure.content[3]), "Since theta-differentiable, (2.1) holds.");
+	const eqNodeInP3 = structure.content[3].content.find((n) => n.text === "2.1");
+	assert.ok(eqNodeInP3 && eqNodeInP3.refs === undefined, "(2.1) in mixed formula block must also be unmasked");
+	appliedMixed.restore();
+	assert.equal(structure.content[3].content, origP3);
+
+	// System prompt keeps inline equation refs while omitting trailing display equation numbers
+	const sysPrompt = styles.buildSystemPrompt({ stylePreset: "natural" });
+	assert.ok(sysPrompt.includes("keep inline equation references like (2.1)"));
+	assert.ok(sysPrompt.includes("Display equations: omit trailing margin equation numbers"));
+});
+
+test("agy_cli omits conflicting --effort when model already specifies a tier or orchestrator", async () => {
+	const runs = [];
+	const mockRunner = {
+		writeTempBinary: async (prefix, ext) => `/tmp/${prefix}${ext}`,
+		removeTempFile: async () => {},
+		dirname: () => "/tmp",
+		basename: (p) => p.split("/").pop(),
+		run: async (req) => {
+			runs.push(req.args);
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ response: '{"F1": "ok"}', is_error: false }),
+				stderr: "",
+			};
+		},
+	};
+	const dataUrl = "data:image/png;base64,iVBORw0KGgo=";
+
+	// Suffixed models (`-medium`, `-high`, `-low`) and orchestrator must NOT pass `--effort`
+	for (const model of ["gemini-helium-medium", "gemini-4-neon-high", "gemini-4-hydrogen-low", "gemini-pro-orchestrator"]) {
+		runs.length = 0;
+		await providers.callVisionModel({
+			protocol: "agy_cli",
+			model,
+			systemPrompt: "SYS",
+			userPrompt: "USR",
+			imageDataUrls: [dataUrl],
+			cliRunner: mockRunner,
+		});
+		assert.equal(runs.length, 1);
+		assert.ok(runs[0].includes("--model") && runs[0].includes(model));
+		assert.ok(!runs[0].includes("--effort"), `model "${model}" must not pass --effort`);
+	}
+
+	// Empty model (CLI default) still passes `--effort low`
+	runs.length = 0;
+	await providers.callVisionModel({
+		protocol: "agy_cli",
+		model: "",
+		systemPrompt: "SYS",
+		userPrompt: "USR",
+		imageDataUrls: [dataUrl],
+		cliRunner: mockRunner,
+	});
+	assert.equal(runs.length, 1);
+	assert.ok(runs[0].includes("--effort") && runs[0][runs[0].indexOf("--effort") + 1] === "low");
+	assert.ok(!runs[0].includes("--model"));
+});
+
+test("detects inline math inside Zotero SDT list items and headings, including Hebrew aleph and <=/>= variants", () => {
+	const structure = {
+		content: [
+			{
+				type: "heading",
+				flowClass: "body",
+				content: [makeTextNode("5. AM = LM for character density ⩽ ℵ1", null, 1, 72, 740)],
+			},
+			{
+				// Zotero SDT list: real SDT items inside `type: "list"` have `type: "listitem"` (no underscore!)
+				type: "list",
+				ordered: true,
+				flowClass: "body",
+				content: [
+					{
+						type: "listitem",
+						content: [
+							makeTextNode("For a C", { italic: true }, 1, 72, 700),
+							makeTextNode("*", { sup: true }, 1, 114, 705),
+							makeTextNode("-algebra with character density at most א", { italic: true }, 1, 120, 700),
+							makeTextNode("1", { sub: true }, 1, 320, 697),
+							makeTextNode(", AM and LM are equivalent.", { italic: true }, 1, 326, 700),
+						],
+					},
+					{
+						type: "listitem",
+						content: [
+							makeTextNode("For every cardinal κ > א1, there exists a unital LM algebra.", { italic: true }, 1, 72, 670),
+						],
+					},
+					{
+						// Missing `⩾` glyph in PDF text extraction leaves two spaces between κ and א1
+						type: "listitem",
+						content: [
+							makeTextNode("For every cardinal κ  א1, there exists a unital AM algebra.", { italic: true }, 1, 72, 640),
+						],
+					},
+					{
+						// Typeless item under `list` also supported
+						content: [
+							makeTextNode("And also ℵ0 holds.", { italic: true }, 1, 72, 620),
+						],
+					},
+				],
+			},
+			{
+				// Multi-letter Hebrew prose must NOT be falsely flagged as math
+				type: "paragraph",
+				flowClass: "body",
+				content: [makeTextNode("Hebrew word שלום אב should stay prose.", null, 1, 72, 600)],
+			},
+			{
+				// Structured multi-row table cells (typeless under `table`) must NOT be scanned as inline math
+				type: "table",
+				flowClass: "body",
+				content: [
+					{
+						content: [
+							{ content: [makeTextNode("α > 0", null, 1, 72, 540)] },
+						],
+					},
+				],
+			},
+		],
+	};
+
+	const found = formulas.extractFormulasFromSDT(structure);
+	const rawList = found.map((f) => f.rawText);
+	assert.ok(rawList.some((r) => r.includes("⩽ ℵ1")), `heading math missed: ${JSON.stringify(rawList)}`);
+	assert.ok(rawList.includes("א1"), `list item (1) aleph_1 missed: ${JSON.stringify(rawList)}`);
+	assert.ok(rawList.includes("κ > א1"), `list item (2) κ > א1 missed: ${JSON.stringify(rawList)}`);
+	assert.ok(rawList.includes("κ  א1"), `list item (3) missing-glyph κ  א1 must merge into one Vision span: ${JSON.stringify(rawList)}`);
+	assert.ok(!rawList.some((r) => r.includes("שלום") || r.includes("אב")), `Hebrew prose falsely flagged: ${JSON.stringify(rawList)}`);
+	assert.ok(!rawList.includes("α > 0"), `Structured table cell must not be scanned as inline math: ${JSON.stringify(rawList)}`);
+
+	// Local lexicon speaks aleph_0 / aleph_1 and κ > ℵ_1 / κ ⩾ ℵ_1 cleanly, while deferring broken `κ  א1` to Vision LLM
+	const fAleph1 = found.find((f) => f.rawText === "א1");
+	const fGt = found.find((f) => f.rawText === "κ > א1");
+	const fMissingOp = found.find((f) => f.rawText === "κ  א1");
+	assert.equal(lexicon.trySpeakSimpleFormula(fAleph1).spokenText, "aleph one");
+	assert.equal(lexicon.trySpeakSimpleFormula(fGt).spokenText, "kappa is greater than aleph one");
+	assert.equal(lexicon.trySpeakSimpleFormula(fMissingOp), null, "missing operator span must go to Vision LLM");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "κ ⩾ ℵ_1" }).spokenText, "kappa is at least aleph one");
+	assert.equal(lexicon.trySpeakSimpleFormula({ kind: "inline", styledText: "ℵ_0" }).spokenText, "aleph null");
+
+	// Overlay applies cleanly onto typeless Zotero SDT list items and restores cleanly
+	const origItem1 = structure.content[1].content[1].content;
+	const applied = formulas.applyDescriptionsToSDT(structure, found, { [fGt.key]: "kappa is greater than aleph one" });
+	assert.equal(applied.inlineApplied, 1);
+	assert.equal(
+		formulas.getBlockFullText(structure.content[1].content[1]),
+		"For every cardinal kappa is greater than aleph one, there exists a unital LM algebra."
+	);
+	applied.restore();
+	assert.equal(structure.content[1].content[1].content, origItem1);
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {

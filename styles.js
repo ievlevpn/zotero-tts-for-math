@@ -112,7 +112,7 @@ function buildSystemPrompt(styleConfig, options = {}) {
 		"Output rules:",
 		"- Return ONLY valid JSON {\"F1\":\"...\",...} for every listed ID.",
 		"- Plain spoken words and standard punctuation only: no markdown, backticks, $, LaTeX, ASCII ops (=,<,>,|), or Unicode math/Greek.",
-		"- Inline: fit [F] grammatically without repeating outside words. Omit bare equation numbers like (2.3) (return \"\")."
+		"- Inline: fit [F] grammatically without repeating outside words; keep inline equation references like (2.1). Display equations: omit trailing margin equation numbers like (2.3)."
 	);
 	return parts.join("\n");
 }

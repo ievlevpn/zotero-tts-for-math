@@ -635,21 +635,18 @@ async function applyOverlayForReader(reader, internal, sdt) {
 	if (!structure) return { applied: 0, total: 0, formulas: [] };
 
 	const formulas = await getCachedFormulasForSDT(internal, sdt, cfg);
-	if (!formulas.length) return { applied: 0, total: 0, formulas: [] };
-
 	const docKey = await getDocKey(reader);
 	const style = mods.resolveStylePrompt(cfg);
-	const descriptions = await cacheStore.getStyleEntries(docKey, style.styleHash);
-	if (!Object.keys(descriptions).length) {
-		return { applied: 0, total: formulas.length, formulas };
-	}
+	const descriptions = formulas.length
+		? await cacheStore.getStyleEntries(docKey, style.styleHash)
+		: {};
 
 	// Guard against concurrent overlay races across awaits
 	restoreOverlay(internal);
 	const result = await mods.applyDescriptionsToSDTAsync(structure, formulas, descriptions, {
 		clone: (val) => cloneIntoReader(val, reader),
 	});
-	if (result.totalApplied > 0) {
+	if (result.totalApplied > 0 || result.unmaskedRefs > 0) {
 		activeOverlays.set(internal, {
 			restore: result.restore,
 			styleHash: style.styleHash,

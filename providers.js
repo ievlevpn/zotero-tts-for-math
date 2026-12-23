@@ -727,9 +727,18 @@ async function callCliVisionModel(params) {
 			let fullPrompt = systemPrompt ? `${systemPrompt}\n\n${userPrompt}` : userPrompt;
 			const args = [
 				"--output-format", "json",
-				"--effort", "low",
 				"--disable-slash-commands",
 			];
+			// agy models like `gemini-helium-medium` or `gemini-4-neon-high` already
+			// encode reasoning effort in the model ID and error if `--effort low` is
+			// also passed; only add `--effort low` when no tier is baked into `model`.
+			const hasExplicitEffortOrFixedTier = !!model && (
+				/(?:^|[-_])(?:none|low|medium|high|xhigh|max)$/i.test(model)
+				|| /orchestrator/i.test(model)
+			);
+			if (!hasExplicitEffortOrFixedTier) {
+				args.push("--effort", "low");
+			}
 			let workdir;
 			if (parsedImgs.length) {
 				const refs = [];

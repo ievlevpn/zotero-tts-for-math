@@ -305,7 +305,16 @@ function isLeafTextBlock(block) {
 	return block.content.length > 0;
 }
 
-function walkLeafBlocks(content, cb, prefix = []) {
+function isIsolatedHebrewCardinal(text, idx) {
+	const cp = text.codePointAt(idx);
+	if (cp < 0x05d0 || cp > 0x05d3) return false; // א ב ג ד (\aleph, \beth, \gimel, \daleth)
+	const prev = idx > 0 ? text.codePointAt(idx - 1) : 0;
+	const next = idx + 1 < text.length ? text.codePointAt(idx + 1) : 0;
+	const isHebrew = (c) => c >= 0x0590 && c <= 0x05ff;
+	return !isHebrew(prev) && !isHebrew(next);
+}
+
+function walkLeafBlocks(content, cb, prefix = [], parentType = null) {
 	if (!Array.isArray(content)) return;
 	for (let i = 0; i < content.length; i++) {
 		const block = content[i];
@@ -313,9 +322,9 @@ function walkLeafBlocks(content, cb, prefix = []) {
 		if (block.flowClass === "excluded") continue;
 		const ref = [...prefix, i];
 		if (isLeafTextBlock(block)) {
-			cb(block, ref);
+			cb(block, ref, parentType);
 		} else if (Array.isArray(block.content)) {
-			walkLeafBlocks(block.content, cb, ref);
+			walkLeafBlocks(block.content, cb, ref, block.type || parentType);
 		}
 	}
 }
@@ -382,7 +391,7 @@ function looksLikeMisclassifiedDisplayEquation(block) {
 
 	const mathUnicode = countMathUnicode(text);
 	const hasSubSup = block.content.some((n) => (n?.style?.sub || n?.style?.sup) && !n?.refs?.length);
-	const hasRelation = /[=<>≤≥≈≠≡∈∉⊂⊆→↦⇒⇔±×÷]/.test(text);
+	const hasRelation = /[=<>≤≥⩽⩾≈≠≡∈∉⊂⊆→↦⇒⇔±×÷]/.test(text);
 	const nonWs = text.replace(/\s+/g, "").length;
 	if (nonWs < 3) return false;
 
@@ -811,8 +820,20 @@ function classifyToken(tokText, start, end, flat, mostlyItalic, anyRef) {
 		return { role: "strong", hardForTts: true, isScript: true };
 	}
 
-	// Math Unicode or Greek letters
-	if (hasMathUnicode(tokText)) {
+	// Unicode minus `−` (U+2212) directly attached to a following prose word
+	// (e.g. `θ−differentiable`) acts as a compound hyphen, not a math operator.
+	if (tokText === "−") {
+		const afterWord = flat.text.slice(end).match(/^([A-Za-z]{2,})/);
+		if (afterWord) {
+			const w = afterWord[1].toLowerCase();
+			if (!MATH_WORDS.has(w) && (afterWord[1].length >= 3 || SHORT_PROSE_WORDS.has(w))) {
+				return { role: "bridge", hardForTts: false };
+			}
+		}
+	}
+
+	// Math Unicode, Greek letters, or isolated Hebrew cardinal symbols (א, ב, ג, ד)
+	if (hasMathUnicode(tokText) || (tokText.length === 1 && isIsolatedHebrewCardinal(flat.text, start))) {
 		return { role: "strong", hardForTts: true };
 	}
 
@@ -1015,7 +1036,7 @@ function yieldMacrotask() {
 
 function extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas) {
 	const { includeDisplay, includeInline, includeTables, pageFilter, options } = opts;
-	const { block, ref } = leafBlocks[idx];
+	const { block, ref, parentType } = leafBlocks[idx];
 
 	if (block.type === "table") {
 		if (!includeTables) return;
@@ -1101,7 +1122,19 @@ function extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas) {
 		return;
 	}
 
-	if (includeInline && (block.type === "paragraph" || block.type === "list_item" || block.type === "caption")) {
+	// Zotero SDT uses `type: "listitem"` (no underscore) inside `type: "list"`,
+	// and may also have typeless leaf items under `list`/`blockquote`; headings
+	// and blockquotes can also carry inline math.
+	const isInlineEligible =
+		block.type === "paragraph"
+		|| block.type === "listitem"
+		|| block.type === "list_item"
+		|| block.type === "caption"
+		|| block.type === "heading"
+		|| block.type === "blockquote"
+		|| (!block.type && (parentType === "list" || parentType === "blockquote"));
+
+	if (includeInline && isInlineEligible) {
 		// Quick page filter check before scanning inline tokens
 		if (pageFilter) {
 			const bRects = collectBlockPageRects(block);
@@ -1128,8 +1161,8 @@ function extractFormulasFromSDT(structure, options = {}) {
 	};
 
 	const leafBlocks = [];
-	walkLeafBlocks(structure.content, (block, ref) => {
-		leafBlocks.push({ block, ref });
+	walkLeafBlocks(structure.content, (block, ref, parentType) => {
+		leafBlocks.push({ block, ref, parentType });
 	});
 
 	const formulas = [];
@@ -1154,8 +1187,8 @@ async function extractFormulasFromSDTAsync(structure, options = {}) {
 	};
 
 	const leafBlocks = [];
-	walkLeafBlocks(structure.content, (block, ref) => {
-		leafBlocks.push({ block, ref });
+	walkLeafBlocks(structure.content, (block, ref, parentType) => {
+		leafBlocks.push({ block, ref, parentType });
 	});
 
 	const formulas = [];
@@ -1180,11 +1213,136 @@ function getBlockByRef(structure, ref) {
 	return cur;
 }
 
+// --- Internal cross-reference unmasking for Read Aloud ---------------------
+// Zotero's Read Aloud (`getElidedRanges` / `isLinkGroup` in reader.js) elides
+// any `(...)` or `[...]` group where >= 25% of non-whitespace chars come from
+// nodes with `node.refs`. That skips bibliography citations, but also silently
+// drops hyperref equation labels like `(2.1)` and cross-refs like `(Theorem 2.1)`.
+// During Read Aloud we temporarily omit `refs` on parenthesized non-citation
+// internal links (restored cleanly on `deactivate()`).
+
+const BIB_HEADING_RE = /^(?:[\dA-Z]+(?:\.\d+)*\.?\s+)?(?:references|bibliography|works\s+cited|literature\s+cited)\s*$/i;
+const AUTHOR_YEAR_CITATION_RE = /\b(?:19|20)\d{2}[a-z]?\b/;
+
+function findBibliographyStartIndex(structure) {
+	if (!structure || !Array.isArray(structure.content)) return -1;
+	let bibIdx = -1;
+	for (let i = 0; i < structure.content.length; i++) {
+		const block = structure.content[i];
+		if (!block || typeof block !== "object") continue;
+		const text = getBlockFullText(block).trim();
+		if (!text || text.length > 48) continue;
+		if ((block.type === "heading" || block.type === "paragraph") && BIB_HEADING_RE.test(text)) {
+			bibIdx = i;
+		}
+	}
+	return bibIdx;
+}
+
+function isCitationOrFootnoteRef(structure, refPath, bibStartIndex) {
+	if (!Array.isArray(refPath) || !refPath.length) return true;
+	if (bibStartIndex >= 0 && Number.isInteger(refPath[0]) && refPath[0] >= bibStartIndex) {
+		return true;
+	}
+	let cur = structure;
+	for (let i = 0; i < refPath.length; i++) {
+		const idx = refPath[i];
+		if (!cur || !Array.isArray(cur.content) || !Number.isInteger(idx) || idx < 0 || idx >= cur.content.length) {
+			return true; // unresolvable ref — stay conservative
+		}
+		cur = cur.content[idx];
+		if (!cur || typeof cur !== "object") return true;
+		if (cur.reference || cur.type === "note" || cur.flowClass === "excluded") {
+			return true;
+		}
+	}
+	return false;
+}
+
+function findUnmaskableRefNodeIndices(block, structure, bibStartIndex) {
+	if (!block || !Array.isArray(block.content) || !structure) return null;
+	let hasCandidate = false;
+	for (let i = 0; i < block.content.length; i++) {
+		const n = block.content[i];
+		if (n?.refs?.length && !n?.style?.sup) {
+			hasCandidate = true;
+			break;
+		}
+	}
+	if (!hasCandidate) return null;
+
+	let text = "";
+	const spans = [];
+	for (let i = 0; i < block.content.length; i++) {
+		const n = block.content[i];
+		const t = typeof n?.text === "string" ? n.text : "";
+		spans.push({ index: i, start: text.length, end: text.length + t.length, node: n });
+		text += t;
+	}
+
+	const parenGroups = [];
+	const stack = [];
+	for (let i = 0; i < text.length; i++) {
+		if (text[i] === "(") {
+			stack.push(i);
+		} else if (text[i] === ")" && stack.length) {
+			const start = stack.pop();
+			parenGroups.push({ start, end: i + 1 });
+		}
+	}
+	if (!parenGroups.length) return null;
+
+	const unmask = new Set();
+	for (const group of parenGroups) {
+		const inner = text.slice(group.start + 1, group.end - 1);
+		if (AUTHOR_YEAR_CITATION_RE.test(inner)) continue;
+		for (const sp of spans) {
+			if (sp.end <= group.start || sp.start >= group.end) continue;
+			const node = sp.node;
+			if (!node?.refs?.length || node.style?.sup) continue;
+			const allInternalNonCitation = node.refs.every((r) => !isCitationOrFootnoteRef(structure, r, bibStartIndex));
+			if (allInternalNonCitation) {
+				unmask.add(sp.index);
+			}
+		}
+	}
+	return unmask.size ? unmask : null;
+}
+
+function cloneNodeForOverlay(node, omitRefs = false) {
+	if (!node || typeof node !== "object") return node;
+	const out = { text: node.text };
+	if (node.style) out.style = { ...node.style };
+	if (node.anchor) {
+		const anchor = {};
+		if (node.anchor.textMap !== undefined) anchor.textMap = node.anchor.textMap;
+		if (node.anchor.pageRects !== undefined) {
+			anchor.pageRects = Array.isArray(node.anchor.pageRects)
+				? node.anchor.pageRects.map((r) => (Array.isArray(r) ? [...r] : r))
+				: node.anchor.pageRects;
+		}
+		out.anchor = anchor;
+	}
+	if (!omitRefs && node.refs) {
+		out.refs = Array.isArray(node.refs)
+			? node.refs.map((r) => (Array.isArray(r) ? [...r] : r))
+			: node.refs;
+	}
+	if (node.backRefs) {
+		out.backRefs = Array.isArray(node.backRefs)
+			? node.backRefs.map((r) => (Array.isArray(r) ? [...r] : r))
+			: node.backRefs;
+	}
+	if (node.target) out.target = { ...node.target };
+	return out;
+}
+
 // Build a clean replacement node array for a block given a list of non-overlapping
 // inline formula replacements [{ start, end, spokenText, pageRects }].
-function buildInlineReplacedNodes(block, replacements) {
+function buildInlineReplacedNodes(block, replacements, unmaskRefNodeIndices = null) {
 	const flat = flattenBlock(block);
 	const sorted = [...replacements].sort((a, b) => a.start - b.start);
+	const normalizeCompoundMinusAt = new Set();
 
 	// Slice the original block's nodes over character range [from, to) preserving textMap!
 	const emitOriginalSlice = (out, from, to) => {
@@ -1193,12 +1351,29 @@ function buildInlineReplacedNodes(block, replacements) {
 			if (meta.end <= from || meta.start >= to) continue;
 			const localStart = Math.max(0, from - meta.start);
 			const localEnd = Math.min(meta.node.text.length, to - meta.start);
-			const sliceText = meta.node.text.slice(localStart, localEnd);
+			let sliceText = meta.node.text.slice(localStart, localEnd);
 			if (!sliceText) continue;
+
+			if (normalizeCompoundMinusAt.size) {
+				const sliceAbsStart = meta.start + localStart;
+				const sliceAbsEnd = meta.start + localEnd;
+				for (const pos of normalizeCompoundMinusAt) {
+					if (pos >= sliceAbsStart && pos < sliceAbsEnd) {
+						const rel = pos - sliceAbsStart;
+						if (sliceText[rel] === "−") {
+							sliceText = `${sliceText.slice(0, rel)}-${sliceText.slice(rel + 1)}`;
+						}
+					}
+				}
+			}
 
 			const nextNode = { text: sliceText };
 			if (meta.node.style) nextNode.style = { ...meta.node.style };
-			if (meta.node.refs) nextNode.refs = meta.node.refs;
+			if (meta.node.refs && !(unmaskRefNodeIndices && unmaskRefNodeIndices.has(meta.index))) {
+				nextNode.refs = Array.isArray(meta.node.refs)
+					? meta.node.refs.map((r) => (Array.isArray(r) ? [...r] : r))
+					: meta.node.refs;
+			}
 
 			if (meta.runs && meta.runs.length) {
 				// Count non-whitespace chars before localStart and inside [localStart, localEnd)
@@ -1234,12 +1409,26 @@ function buildInlineReplacedNodes(block, replacements) {
 		emitOriginalSlice(out, cursor, rep.start);
 
 		const spoken = String(rep.spokenText ?? "").trim();
+		let nextCursor = rep.end;
 		if (spoken) {
-			// Ensure clean spacing around the spoken formula phrase when dropped into prose
+			// Ensure clean spacing around the spoken formula phrase when dropped into prose.
+			// Do not insert spaces adjacent to compound hyphens/dashes (`θ-differentiable`, `non-θ`),
+			// collapse stray PDF italic-kerning whitespace before `-word`, and normalize compound `−` -> `-`.
 			const prevChar = rep.start > 0 ? flat.text[rep.start - 1] : "";
-			const nextChar = rep.end < flat.text.length ? flat.text[rep.end] : "";
-			const needLeadingSpace = prevChar && !/[\s(\[{“‘"']/.test(prevChar);
-			const needTrailingSpace = nextChar && !/[\s.,;:!?)}\]”’"']/.test(nextChar);
+			const rest = flat.text.slice(rep.end);
+			const kerningCompound = rest.match(/^(\s+)([-–−])(?=[A-Za-z]{2,})/);
+			if (kerningCompound) {
+				nextCursor = rep.end + kerningCompound[1].length;
+				if (kerningCompound[2] === "−") {
+					normalizeCompoundMinusAt.add(nextCursor);
+				}
+			} else if (/^−(?=[A-Za-z]{2,})/.test(rest)) {
+				normalizeCompoundMinusAt.add(rep.end);
+			}
+
+			const nextChar = nextCursor < flat.text.length ? flat.text[nextCursor] : "";
+			const needLeadingSpace = prevChar && !/[\s(\[{“‘"'–—\-−]/.test(prevChar);
+			const needTrailingSpace = nextChar && !/[\s.,;:!?)}\]”’"'–—\-−]/.test(nextChar);
 
 			if (needLeadingSpace) out.push({ text: " " });
 			out.push({
@@ -1248,7 +1437,7 @@ function buildInlineReplacedNodes(block, replacements) {
 			});
 			if (needTrailingSpace) out.push({ text: " " });
 		}
-		cursor = rep.end;
+		cursor = nextCursor;
 	}
 	emitOriginalSlice(out, cursor, flat.text.length);
 	return out;
@@ -1271,7 +1460,7 @@ function groupFormulaDescriptionsByBlock(formulas, descriptionsByKey) {
 	return byBlock;
 }
 
-function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts) {
+function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts, bibStartIndex, touchedBlocks, unmaskInternalRefs = true) {
 	const ref = entries[0].formula.blockRef;
 	const block = getBlockByRef(structure, ref);
 	if (!block || !Array.isArray(block.content)) return;
@@ -1287,6 +1476,7 @@ function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, co
 			: [{ text: " ", anchor: { pageRects } }];
 		savedBlocks.push({ block, originalContent });
 		block.content = clone(newContent);
+		touchedBlocks.add(block);
 		if (wholeBlockEntry.formula.kind === "table") counts.tableApplied++;
 		else counts.displayApplied++;
 	} else {
@@ -1296,11 +1486,29 @@ function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, co
 			spokenText: e.spokenText,
 			pageRects: e.formula.pageRects,
 		}));
-		const newContent = buildInlineReplacedNodes(block, replacements);
+		const unmaskSet = unmaskInternalRefs ? findUnmaskableRefNodeIndices(block, structure, bibStartIndex) : null;
+		const newContent = buildInlineReplacedNodes(block, replacements, unmaskSet);
 		savedBlocks.push({ block, originalContent });
 		block.content = clone(newContent);
+		touchedBlocks.add(block);
 		counts.inlineApplied += replacements.length;
+		if (unmaskSet) counts.unmaskedRefs += unmaskSet.size;
 	}
+}
+
+function unmaskInternalRefsInBlock(block, ref, structure, bibStartIndex, clone, savedBlocks, counts, touchedBlocks) {
+	if (!block || touchedBlocks.has(block)) return;
+	if (block.type === "math" || block.type === "table" || block.type === "note") return;
+	if (bibStartIndex >= 0 && Array.isArray(ref) && ref[0] >= bibStartIndex) return;
+	const unmaskSet = findUnmaskableRefNodeIndices(block, structure, bibStartIndex);
+	if (!unmaskSet) return;
+
+	const originalContent = block.content;
+	const newContent = block.content.map((node, ni) => cloneNodeForOverlay(node, unmaskSet.has(ni)));
+	savedBlocks.push({ block, originalContent });
+	block.content = clone(newContent);
+	touchedBlocks.add(block);
+	counts.unmaskedRefs += unmaskSet.size;
 }
 
 function makeOverlayResult(savedBlocks, counts) {
@@ -1320,6 +1528,7 @@ function makeOverlayResult(savedBlocks, counts) {
 		displayApplied: counts.displayApplied,
 		inlineApplied: counts.inlineApplied,
 		tableApplied: counts.tableApplied,
+		unmaskedRefs: counts.unmaskedRefs,
 		totalApplied: counts.displayApplied + counts.inlineApplied + counts.tableApplied,
 		restore,
 	};
@@ -1332,11 +1541,20 @@ function makeOverlayResult(savedBlocks, counts) {
 function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options = {}) {
 	const clone = options.clone || ((v) => v);
 	const savedBlocks = [];
-	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0 };
-	const byBlock = groupFormulaDescriptionsByBlock(formulas, descriptionsByKey);
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0 };
+	const touchedBlocks = new Set();
+	const unmaskInternalRefs = options.unmaskInternalRefs !== false;
+	const bibStartIndex = unmaskInternalRefs ? findBibliographyStartIndex(structure) : -1;
+	const byBlock = groupFormulaDescriptionsByBlock(formulas || [], descriptionsByKey || {});
 
 	for (const entries of byBlock.values()) {
-		applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts);
+		applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts, bibStartIndex, touchedBlocks, unmaskInternalRefs);
+	}
+
+	if (unmaskInternalRefs && structure && Array.isArray(structure.content)) {
+		walkLeafBlocks(structure.content, (block, ref) => {
+			unmaskInternalRefsInBlock(block, ref, structure, bibStartIndex, clone, savedBlocks, counts, touchedBlocks);
+		});
 	}
 
 	return makeOverlayResult(savedBlocks, counts);
@@ -1348,14 +1566,39 @@ async function applyDescriptionsToSDTAsync(structure, formulas, descriptionsByKe
 	const clone = options.clone || ((v) => v);
 	const yieldEvery = Math.max(16, Number(options.yieldEvery) || 120);
 	const savedBlocks = [];
-	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0 };
-	const byBlock = groupFormulaDescriptionsByBlock(formulas, descriptionsByKey);
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0 };
+	const touchedBlocks = new Set();
+	const unmaskInternalRefs = options.unmaskInternalRefs !== false;
+	const bibStartIndex = unmaskInternalRefs ? findBibliographyStartIndex(structure) : -1;
+	const byBlock = groupFormulaDescriptionsByBlock(formulas || [], descriptionsByKey || {});
 	const allEntries = [...byBlock.values()];
 
 	for (let i = 0; i < allEntries.length; i++) {
-		applyBlockDescriptionEntries(structure, allEntries[i], clone, savedBlocks, counts);
+		applyBlockDescriptionEntries(structure, allEntries[i], clone, savedBlocks, counts, bibStartIndex, touchedBlocks, unmaskInternalRefs);
 		if ((i + 1) % yieldEvery === 0 && i + 1 < allEntries.length) {
 			await yieldMacrotask();
+		}
+	}
+
+	if (unmaskInternalRefs && structure && Array.isArray(structure.content)) {
+		const leafBlocks = [];
+		walkLeafBlocks(structure.content, (block, ref) => {
+			leafBlocks.push({ block, ref });
+		});
+		for (let i = 0; i < leafBlocks.length; i++) {
+			unmaskInternalRefsInBlock(
+				leafBlocks[i].block,
+				leafBlocks[i].ref,
+				structure,
+				bibStartIndex,
+				clone,
+				savedBlocks,
+				counts,
+				touchedBlocks
+			);
+			if ((i + 1) % yieldEvery === 0 && i + 1 < leafBlocks.length) {
+				await yieldMacrotask();
+			}
 		}
 	}
 
@@ -1381,7 +1624,10 @@ function replaceInlineInSegmentText(segText, rawText, spokenText, context = "") 
 			try {
 				const re = new RegExp(pat);
 				if (re.test(segText)) {
-					return segText.replace(re, (_, pre, _mid, post) => `${pre}${spokenText}${post}`);
+					return segText.replace(re, (_, pre, _mid, post) => {
+						const cleanPost = post.replace(/^\s*([-–−])(?=[A-Za-z]{2,})/, (_, dash) => (dash === "−" ? "-" : dash));
+						return `${pre}${spokenText}${cleanPost}`;
+					});
 				}
 			} catch {}
 		}
