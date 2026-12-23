@@ -42,10 +42,13 @@ const PREF_DEFAULTS = {
 	customPrompt: "",
 	tableStylePreset: "explain",
 	tableCustomPrompt: "",
+	imageStylePreset: "explain",
+	imageCustomPrompt: "",
 	extraInstructions: "",
 	includeDisplay: true,
 	includeInline: true,
 	includeTables: true,
+	includeImages: false,
 	useLocalLexicon: true,
 	autoJit: true,
 	batchSize: 28,
@@ -217,10 +220,13 @@ function getConfig() {
 		customPrompt: String(getPref("customPrompt") || ""),
 		tableStylePreset: String(getPref("tableStylePreset") || PREF_DEFAULTS.tableStylePreset),
 		tableCustomPrompt: String(getPref("tableCustomPrompt") || ""),
+		imageStylePreset: String(getPref("imageStylePreset") || PREF_DEFAULTS.imageStylePreset),
+		imageCustomPrompt: String(getPref("imageCustomPrompt") || ""),
 		extraInstructions: String(getPref("extraInstructions") || ""),
 		includeDisplay: getPref("includeDisplay") !== false,
 		includeInline: getPref("includeInline") !== false,
 		includeTables: getPref("includeTables") !== false,
+		includeImages: getPref("includeImages") === true,
 		useLocalLexicon: getPref("useLocalLexicon") !== false,
 		autoJit: getPref("autoJit") !== false,
 		batchSize: Math.max(4, Math.min(48, Number(getPref("batchSize")) || PREF_DEFAULTS.batchSize)),
@@ -596,7 +602,7 @@ function restoreOverlay(internal) {
 async function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
 	const structure = waive(sdt?.structure);
 	if (!structure) return [];
-	const optKey = `${cfg.includeDisplay ? 1 : 0}:${cfg.includeInline ? 1 : 0}:${cfg.includeTables ? 1 : 0}`;
+	const optKey = `${cfg.includeDisplay ? 1 : 0}:${cfg.includeInline ? 1 : 0}:${cfg.includeTables ? 1 : 0}:${cfg.includeImages ? 1 : 0}`;
 	let byOpt = extractedFormulaCache.get(structure);
 	if (!byOpt) {
 		byOpt = new Map();
@@ -617,6 +623,7 @@ async function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
 				includeDisplay: cfg.includeDisplay,
 				includeInline: cfg.includeInline,
 				includeTables: cfg.includeTables,
+				includeImages: cfg.includeImages,
 			}).then((found) => {
 				byOpt.set(optKey, found);
 				return found;
@@ -633,19 +640,29 @@ async function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
 function resolveStylesForConfig(cfg) {
 	const formulaStyle = mods.resolveStylePrompt(cfg);
 	const tableStyle = mods.resolveTableStylePrompt(cfg, formulaStyle);
-	return { formulaStyle, tableStyle };
+	const imageStyle = mods.resolveImageStylePrompt(cfg);
+	return { formulaStyle, tableStyle, imageStyle };
+}
+
+function getStyleForKind(kind, stylesInfo) {
+	if (kind === "table") return stylesInfo.tableStyle;
+	if (kind === "image") return stylesInfo.imageStyle;
+	return stylesInfo.formulaStyle;
 }
 
 async function loadCachedEntriesForItems(docKey, formulas, stylesInfo) {
-	const { formulaStyle, tableStyle } = stylesInfo;
+	const { formulaStyle, tableStyle, imageStyle } = stylesInfo;
 	const formulaMap = await cacheStore.getStyleEntries(docKey, formulaStyle.styleHash);
-	if (tableStyle.styleHash === formulaStyle.styleHash || !formulas.some((f) => f.kind === "table")) {
+	const needTables = tableStyle.styleHash !== formulaStyle.styleHash && formulas.some((f) => f.kind === "table");
+	const needImages = formulas.some((f) => f.kind === "image");
+	if (!needTables && !needImages) {
 		return formulaMap;
 	}
-	const tableMap = await cacheStore.getStyleEntries(docKey, tableStyle.styleHash);
+	const tableMap = needTables ? await cacheStore.getStyleEntries(docKey, tableStyle.styleHash) : formulaMap;
+	const imageMap = needImages ? await cacheStore.getStyleEntries(docKey, imageStyle.styleHash) : {};
 	const merged = {};
 	for (const f of formulas) {
-		const src = f.kind === "table" ? tableMap : formulaMap;
+		const src = f.kind === "table" ? tableMap : f.kind === "image" ? imageMap : formulaMap;
 		if (Object.prototype.hasOwnProperty.call(src, f.key)) {
 			merged[f.key] = src[f.key];
 		}
@@ -654,15 +671,18 @@ async function loadCachedEntriesForItems(docKey, formulas, stylesInfo) {
 }
 
 async function loadCachedRecordsForItems(docKey, formulas, stylesInfo) {
-	const { formulaStyle, tableStyle } = stylesInfo;
+	const { formulaStyle, tableStyle, imageStyle } = stylesInfo;
 	const formulaRecs = await cacheStore.getStyleFormulaRecords(docKey, formulaStyle.styleHash);
-	if (tableStyle.styleHash === formulaStyle.styleHash || !formulas.some((f) => f.kind === "table")) {
+	const needTables = tableStyle.styleHash !== formulaStyle.styleHash && formulas.some((f) => f.kind === "table");
+	const needImages = formulas.some((f) => f.kind === "image");
+	if (!needTables && !needImages) {
 		return formulaRecs;
 	}
-	const tableRecs = await cacheStore.getStyleFormulaRecords(docKey, tableStyle.styleHash);
+	const tableRecs = needTables ? await cacheStore.getStyleFormulaRecords(docKey, tableStyle.styleHash) : formulaRecs;
+	const imageRecs = needImages ? await cacheStore.getStyleFormulaRecords(docKey, imageStyle.styleHash) : {};
 	const merged = {};
 	for (const f of formulas) {
-		const src = f.kind === "table" ? tableRecs : formulaRecs;
+		const src = f.kind === "table" ? tableRecs : f.kind === "image" ? imageRecs : formulaRecs;
 		if (Object.prototype.hasOwnProperty.call(src, f.key)) {
 			merged[f.key] = src[f.key];
 		}
@@ -670,41 +690,39 @@ async function loadCachedRecordsForItems(docKey, formulas, stylesInfo) {
 	return merged;
 }
 
-async function loadCombinedStyleUsage(docKey, stylesInfo) {
-	const { formulaStyle, tableStyle } = stylesInfo;
-	const formulaUsage = await cacheStore.getStyleUsage(docKey, formulaStyle.styleHash);
-	if (tableStyle.styleHash === formulaStyle.styleHash) return formulaUsage;
-	const tableUsage = await cacheStore.getStyleUsage(docKey, tableStyle.styleHash);
+async function loadCombinedStyleUsage(docKey, stylesInfo, cfg = null) {
+	const { formulaStyle, tableStyle, imageStyle } = stylesInfo;
+	const hashes = new Set([formulaStyle.styleHash]);
+	if (tableStyle.styleHash !== formulaStyle.styleHash) hashes.add(tableStyle.styleHash);
+	if (!cfg || cfg.includeImages) hashes.add(imageStyle.styleHash);
+	if (hashes.size === 1) return cacheStore.getStyleUsage(docKey, formulaStyle.styleHash);
 	const combined = mods.createEmptyUsageTotals();
-	if (formulaUsage) mods.addUsageTotals(combined, formulaUsage);
-	if (tableUsage) mods.addUsageTotals(combined, tableUsage);
+	for (const h of hashes) {
+		const u = await cacheStore.getStyleUsage(docKey, h);
+		if (u) mods.addUsageTotals(combined, u);
+	}
 	return combined;
 }
 
 async function putItemsToStyleCaches(docKey, items, stylesInfo, meta = {}) {
-	const { formulaStyle, tableStyle } = stylesInfo;
-	if (tableStyle.styleHash === formulaStyle.styleHash) {
-		await cacheStore.putFormulas(docKey, formulaStyle.styleHash, items, {
-			...meta,
-			styleLabel: formulaStyle.label,
-		});
-		return;
+	const byBucket = new Map(); // styleHash -> { style, items }
+	for (const it of items) {
+		const st = getStyleForKind(it.kind, stylesInfo);
+		let entry = byBucket.get(st.styleHash);
+		if (!entry) {
+			entry = { style: st, items: [] };
+			byBucket.set(st.styleHash, entry);
+		}
+		entry.items.push(it);
 	}
-	const formulaItems = items.filter((it) => it.kind !== "table");
-	const tableItems = items.filter((it) => it.kind === "table");
-	// Attach usage to only one bucket per API call so token totals are never double-counted.
-	if (formulaItems.length) {
-		await cacheStore.putFormulas(docKey, formulaStyle.styleHash, formulaItems, {
+	let usageRecorded = false;
+	for (const { style, items: bucketItems } of byBucket.values()) {
+		await cacheStore.putFormulas(docKey, style.styleHash, bucketItems, {
 			...meta,
-			styleLabel: formulaStyle.label,
+			usage: usageRecorded ? undefined : meta.usage,
+			styleLabel: style.label,
 		});
-	}
-	if (tableItems.length) {
-		await cacheStore.putFormulas(docKey, tableStyle.styleHash, tableItems, {
-			...meta,
-			usage: formulaItems.length ? undefined : meta.usage,
-			styleLabel: tableStyle.label,
-		});
+		usageRecorded = true;
 	}
 }
 
@@ -733,7 +751,7 @@ async function applyOverlayForReader(reader, internal, sdt) {
 	if (result.totalApplied > 0 || result.unmaskedRefs > 0 || result.proseFixed > 0) {
 		activeOverlays.set(internal, {
 			restore: result.restore,
-			styleHash: `${stylesInfo.formulaStyle.styleHash}|${stylesInfo.tableStyle.styleHash}`,
+			styleHash: `${stylesInfo.formulaStyle.styleHash}|${stylesInfo.tableStyle.styleHash}|${stylesInfo.imageStyle.styleHash}`,
 		});
 		try {
 			waive(sdt.mapper)?.clearCache?.();
@@ -841,6 +859,12 @@ async function runWithConcurrency(items, limit, worker, signal) {
 	if (firstError) throw firstError;
 }
 
+function activeJobCoversPage(reader, pageIndex) {
+	const job = activeJobs.get(reader);
+	if (!job || job.abortController?.signal?.aborted) return false;
+	return job.pageFilter === null || (job.pageFilter instanceof Set && job.pageFilter.has(pageIndex));
+}
+
 // Enhance uncached formulas for a reader (either the entire PDF or a Set of
 // page indices). Renders each needed page once, crops only formulas, deduplicates
 // visually identical recurring inline formulas, packs into labeled contact sheets,
@@ -863,10 +887,47 @@ async function enhanceReaderFormulas(reader, options = {}) {
 
 	const signal = options.signal || null;
 	const onProgress = options.onProgress || (() => {});
+	const onBatchSaved = options.onBatchSaved || (() => {});
+	const onQueueReady = options.onQueueReady || (() => {});
 	const pageFilter = options.pageFilter || null;
 	const formulaKeys = options.formulaKeys || null;
 	const force = !!options.force;
 	const skipLocalLexicon = !!options.skipLocalLexicon || (force && !!formulaKeys);
+	const effectiveStartPage = Number.isInteger(options.startPage)
+		? options.startPage
+		: (pageFilter === null ? getCurrentPageIndex(reader) : null);
+
+	// Stream newly persisted batches straight into active Read Aloud upcoming
+	// segments and notify listeners (popover coverage/preview + toolbar badge).
+	const notifyBatchLive = (entries) => {
+		if (!entries || !entries.length) return;
+		const pages = new Set();
+		const byPageMap = new Map();
+		const descByKey = {};
+		for (const item of entries) {
+			const f = item?.formula;
+			if (!f || typeof item.spokenText !== "string") continue;
+			pages.add(f.pageIndex);
+			descByKey[f.key] = item.spokenText;
+			let list = byPageMap.get(f.pageIndex);
+			if (!list) {
+				list = [];
+				byPageMap.set(f.pageIndex, list);
+			}
+			list.push(f);
+		}
+		try {
+			const manager = waive(internal._readAloudManager);
+			if (manager?.active) {
+				for (const [pIdx, pFormulas] of byPageMap.entries()) {
+					hotUpdateUpcomingSegments(reader, internal, pIdx, descByKey, pFormulas);
+				}
+			}
+		} catch {}
+		try {
+			onBatchSaved({ pages, count: entries.length });
+		} catch {}
+	};
 
 	// Ensure SDT is loaded and inspect cached formula list (never disturbs active
 	// Read Aloud overlay when every formula on the requested pages is already cached).
@@ -925,6 +986,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 		localResolvedCount = localHits.length;
 		enhancedCount += localResolvedCount;
 		for (const h of localHits) updatedFormulas.push(h.formula);
+		notifyBatchLive(localHits);
 	}
 
 	if (!pending.length) {
@@ -965,14 +1027,26 @@ async function enhanceReaderFormulas(reader, options = {}) {
 		}
 		list.push(f);
 	}
-	const pageIndices = [...byPage.keys()].sort((a, b) => a - b);
+	let remainingPages = mods.orderPageIndicesFromStart([...byPage.keys()], effectiveStartPage);
+	const totalPagesToCrop = remainingPages.length;
+	const prioritizePage = (targetPage) => {
+		if (!Number.isInteger(targetPage) || remainingPages.length <= 1) return;
+		remainingPages = mods.orderPageIndicesFromStart(remainingPages, targetPage);
+	};
+	try { onQueueReady(prioritizePage); } catch {}
 
 	const renderDoc = pdfInfo.win.document || Zotero.getMainWindow()?.document;
 	if (!renderDoc) throw new Error("No document available for offscreen canvas rendering.");
 
 	const visualIndex = force ? new Map() : await cacheStore.getVisualIndex(docKey, style.styleHash);
-	const systemPromptFormulaOnly = mods.buildSystemPrompt(cfg, { hasTables: false });
-	const systemPromptWithTables = mods.buildSystemPrompt(cfg, { hasTables: true });
+	const systemPromptCache = new Map();
+	const getSystemPrompt = (hasTables, hasImages) => {
+		const k = `${hasTables ? 1 : 0}:${hasImages ? 1 : 0}`;
+		if (!systemPromptCache.has(k)) {
+			systemPromptCache.set(k, mods.buildSystemPrompt(cfg, { hasTables, hasImages }));
+		}
+		return systemPromptCache.get(k);
+	};
 	// For keyless CLI backends (e.g. Codex/Claude CLI), send up to 3 tile-aligned
 	// 1024x1024 contact sheets per call (~60–84 formulas) to amortize the CLI
 	// harness system-prompt overhead across far fewer calls.
@@ -999,20 +1073,19 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	// producing & caching AI descriptions within seconds rather than cropping
 	// all 164 pages up front. Wrap in try/finally so every completed batch is
 	// guaranteed flushed to disk and applied even when aborted mid-run.
-	let pageCursor = 0;
 	try {
-		while (pageCursor < pageIndices.length) {
+		while (remainingPages.length > 0) {
 			checkAborted();
 			const chunkCrops = [];
 
 			try {
-				while (pageCursor < pageIndices.length && chunkCrops.length < targetUniquePerChunk) {
+				while (remainingPages.length > 0 && chunkCrops.length < targetUniquePerChunk) {
 					checkAborted();
-					const pIdx = pageIndices[pageCursor++];
+					const pIdx = remainingPages.shift();
 					onProgress({
 						phase: "cropping",
 						pagesDone,
-						pagesTotal: pageIndices.length,
+						pagesTotal: totalPagesToCrop,
 						totalFormulas: pendingAll.length,
 						completedFormulas: enhancedCount,
 						localResolved: localResolvedCount,
@@ -1055,6 +1128,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 					);
 					enhancedCount += reusedFromCache.length;
 					for (const r of reusedFromCache) updatedFormulas.push(r.formula);
+					notifyBatchLive(reusedFromCache);
 				}
 
 				if (!unique.length) continue;
@@ -1070,8 +1144,15 @@ async function enhanceReaderFormulas(reader, options = {}) {
 					targetWindow: pdfInfo.win,
 					exportFunction: Cu ? Cu.exportFunction.bind(Cu) : null,
 				};
-				for (let s = 0; s < plannedSheets.length; s += sheetsPerCall) {
-					const slice = plannedSheets.slice(s, s + sheetsPerCall);
+				for (let s = 0; s < plannedSheets.length; ) {
+					// On multi-sheet CLI backends, make the very first call of a multi-sheet
+					// run a fast 1-sheet head start so the user's current page becomes ready
+					// to read quickly while remaining workers pack full 3-sheet calls in parallel.
+					const step = (callsDone === 0 && callPayloads.length === 0 && sheetsPerCall > 1 && plannedSheets.length > 1)
+						? 1
+						: sheetsPerCall;
+					const slice = plannedSheets.slice(s, s + step);
+					s += step;
 					// Renumber badges cleanly F1..Fk per API call
 					let badgeNum = 0;
 					const imageDataUrls = [];
@@ -1111,9 +1192,10 @@ async function enhanceReaderFormulas(reader, options = {}) {
 					const userPrompt = mods.buildBatchUserPrompt(call.manifestItems, { glossary });
 					const expectedBadges = call.manifestItems.map((m) => m.badge);
 					const batchHasTables = call.manifestItems.some((m) => m.kind === "table");
-					const batchSystemPrompt = batchHasTables ? systemPromptWithTables : systemPromptFormulaOnly;
+					const batchHasImages = call.manifestItems.some((m) => m.kind === "image");
+					const batchSystemPrompt = getSystemPrompt(batchHasTables, batchHasImages);
 					const estOutputTokens = call.manifestItems.reduce(
-						(sum, m) => sum + (m.kind === "table" ? 420 : 160),
+						(sum, m) => sum + (m.kind === "table" || m.kind === "image" ? 420 : 160),
 						0
 					);
 
@@ -1179,6 +1261,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 					}
 
 					const toStore = [];
+					const liveEntries = [];
 					for (const item of call.manifestItems) {
 						if (!Object.prototype.hasOwnProperty.call(parsed, item.badge)) continue;
 						const checked = mods.inspectAndRepairSpoken(parsed[item.badge], item.formula.rawText, cfg);
@@ -1198,6 +1281,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 								spokenText,
 								visualHash: entry.visualHash || undefined,
 							});
+							liveEntries.push({ formula: f, spokenText });
 							if (f.kind === "inline" && entry.visualHash && f.rawText && f.rawText.trim().length <= 40) {
 								visualIndex.set(`${f.rawText.trim()}\u0000${entry.visualHash}`, spokenText);
 							}
@@ -1210,24 +1294,23 @@ async function enhanceReaderFormulas(reader, options = {}) {
 							usage: res.usage,
 						});
 						enhancedCount += toStore.length;
-						for (const item of call.manifestItems) {
-							if (!Object.prototype.hasOwnProperty.call(parsed, item.badge)) continue;
-							const copies = groups.get(item.formula.key) || [{ formula: item.formula }];
-							for (const entry of copies) updatedFormulas.push(entry.formula);
-						}
+						for (const entry of liveEntries) updatedFormulas.push(entry.formula);
+						notifyBatchLive(liveEntries);
 					} else if (res.usage) {
-						const usageBucket = batchHasTables && call.manifestItems.every((m) => m.kind === "table")
-							? stylesInfo.tableStyle
-							: stylesInfo.formulaStyle;
+						const onlyKind = call.manifestItems.length && call.manifestItems.every((m) => m.kind === call.manifestItems[0].kind)
+							? call.manifestItems[0].kind
+							: "inline";
+						const usageBucket = getStyleForKind(onlyKind, stylesInfo);
 						await cacheStore.recordCallUsage(docKey, usageBucket.styleHash, res.usage, {
 							styleLabel: usageBucket.label,
 							model: cfg.model,
 						});
 					}
 					if (retryUsage) {
-						const retryBucket = batchHasTables && call.manifestItems.every((m) => m.kind === "table")
-							? stylesInfo.tableStyle
-							: stylesInfo.formulaStyle;
+						const onlyKind = call.manifestItems.length && call.manifestItems.every((m) => m.kind === call.manifestItems[0].kind)
+							? call.manifestItems[0].kind
+							: "inline";
+						const retryBucket = getStyleForKind(onlyKind, stylesInfo);
 						await cacheStore.recordCallUsage(docKey, retryBucket.styleHash, retryUsage, {
 							styleLabel: retryBucket.label,
 							model: cfg.model,
@@ -1295,9 +1378,9 @@ async function enhanceReaderFormulas(reader, options = {}) {
 
 // --- Live JIT Page-Ahead Prefetch During Read Aloud ------------------------
 
-// Update upcoming unplayed display-equation segments on a freshly enhanced page
-// in-place without disturbing the currently playing segment index (compatible
-// with both OpenReader and native Read Aloud).
+// Update upcoming unplayed segments on a freshly enhanced page in-place
+// without disturbing the currently playing segment index (compatible with
+// both OpenReader and native Read Aloud).
 function hotUpdateUpcomingSegments(reader, internal, pageIndex, descriptionsByKey, pageFormulas) {
 	try {
 		const manager = waive(internal?._readAloudManager);
@@ -1311,46 +1394,7 @@ function hotUpdateUpcomingSegments(reader, internal, pageIndex, descriptionsByKe
 			if (waive(segments[i]) === activeSeg) { activeIdx = i; break; }
 		}
 
-		// Map display formulas by blockRef[0] and inline formulas by rawText for
-		// segments strictly beyond activeIdx + 1 (ahead of active playback).
-		const displayByTopBlock = new Map();
-		const inlineByTopBlock = new Map();
-		for (const f of pageFormulas) {
-			const spoken = descriptionsByKey[f.key];
-			if (typeof spoken !== "string") continue;
-			const top = f.blockRef[0];
-			if (f.kind === "display" || f.kind === "table") {
-				displayByTopBlock.set(top, spoken.trim());
-			} else {
-				let list = inlineByTopBlock.get(top);
-				if (!list) { list = []; inlineByTopBlock.set(top, list); }
-				list.push({ rawText: f.rawText, spokenText: spoken.trim(), context: f.context || "" });
-			}
-		}
-
-		const safeStart = Math.max(0, activeIdx + 2);
-		for (let i = safeStart; i < segments.length; i++) {
-			const seg = waive(segments[i]);
-			if (!seg || typeof seg.text !== "string") continue;
-			const sp = waive(seg.sourcePosition);
-			if (!sp || sp.pageIndex !== pageIndex) continue;
-
-			const pos = waive(seg.position);
-			const topBlock = pos?.start?.[0];
-			if (!Number.isInteger(topBlock)) continue;
-
-			if (displayByTopBlock.has(topBlock)) {
-				const spoken = displayByTopBlock.get(topBlock);
-				seg.text = spoken || " ";
-			} else if (inlineByTopBlock.has(topBlock)) {
-				let updated = seg.text;
-				for (const rep of inlineByTopBlock.get(topBlock)) {
-					if (!rep.rawText) continue;
-					updated = mods.replaceInlineInSegmentText(updated, rep.rawText, rep.spokenText, rep.context);
-				}
-				if (updated !== seg.text) seg.text = updated;
-			}
-		}
+		mods.hotUpdateSegmentsList(segments, activeIdx, pageIndex, descriptionsByKey, pageFormulas, { waive });
 	} catch (e) {
 		Zotero.debug(`TTS for Math: hotUpdateUpcomingSegments - ${e}`);
 	}
@@ -1394,20 +1438,30 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 				return allFormulas.some((f) => f.pageIndex === p && !Object.prototype.hasOwnProperty.call(existing, f.key));
 			};
 
-			// On CLI backends, if the immediate next page is already cached (or in-flight),
-			// wait until we actually approach uncached pages so we batch a full wave instead
-			// of firing a separate CLI call on every single page turn.
+			// On CLI backends, if the immediate next page is already cached (or in-flight /
+			// covered by an active background job), wait until we actually approach uncached
+			// pages so we batch a full wave instead of firing a separate CLI call per page.
+			const isBusyPage = (p) => inFlight.has(p) || activeJobCoversPage(reader, p);
 			const nextPage = fromPageIndex + 1;
-			if (isCli && nextPage < numPages && !inFlight.has(nextPage) && !pageHasUncached(nextPage)) {
+			if (isCli && nextPage < numPages && !isBusyPage(nextPage) && !pageHasUncached(nextPage)) {
 				const secondPage = fromPageIndex + 2;
-				if (secondPage >= numPages || (!inFlight.has(secondPage) && !pageHasUncached(secondPage))) {
+				if (secondPage >= numPages || (!isBusyPage(secondPage) && !pageHasUncached(secondPage))) {
 					return;
 				}
 			}
 
+			let prioritized = false;
 			const scanEnd = Math.min(numPages - 1, fromPageIndex + waveSize + (isCli ? 2 : 0));
 			for (let p = fromPageIndex + 1; p <= scanEnd && pagesToQueue.length < waveSize; p++) {
-				if (!inFlight.has(p) && pageHasUncached(p)) pagesToQueue.push(p);
+				if (!pageHasUncached(p)) continue;
+				if (activeJobCoversPage(reader, p)) {
+					if (!prioritized) {
+						activeJobs.get(reader)?.prioritizePage?.(p);
+						prioritized = true;
+					}
+					continue;
+				}
+				if (!inFlight.has(p)) pagesToQueue.push(p);
 			}
 			if (!pagesToQueue.length) return;
 
@@ -1417,12 +1471,7 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 			const abortController = createAbortController();
 			untrackAbort = trackAbortController(reader, abortController);
 			const res = await enhanceReaderFormulas(reader, { pageFilter: pageSet, signal: abortController.signal });
-			if (res.enhanced > 0 && res.updatedFormulas?.length) {
-				const descriptions = await loadCachedEntriesForItems(docKey, res.updatedFormulas, stylesInfo);
-				for (const p of pagesToQueue) {
-					const pf = res.updatedFormulas.filter((f) => f.pageIndex === p);
-					if (pf.length) hotUpdateUpcomingSegments(reader, internal, p, descriptions, pf);
-				}
+			if (res.enhanced > 0) {
 				updateToolbarBadge(reader);
 			}
 		} catch (e) {
@@ -1460,12 +1509,13 @@ function attachReadAloudHooks(reader) {
 					const sdt = waive(await self._loadSDT());
 					if (sdt?.structure) {
 						const startPage = getStartPageForReadAloud(ownerReader, self);
-						// If JIT is enabled and the starting page isn't cached yet, enhance
-						// it before building segments so the first formula is ready!
-						// On CLI backends, bundle [startPage, startPage + 1] together in one
-						// call when startPage is uncached so we don't pay a 2nd CLI invocation
-						// 10ms later for page 2.
-						if (cfg.autoJit && isProviderConfigured(cfg)) {
+						// If a background enhancement job (e.g. Whole PDF) already covers
+						// startPage, prioritize startPage in its queue and start Read Aloud
+						// immediately with everything already cached — newly completed batches
+						// stream into upcoming segments live via hotUpdateUpcomingSegments.
+						if (activeJobCoversPage(ownerReader, startPage)) {
+							activeJobs.get(ownerReader)?.prioritizePage?.(startPage);
+						} else if (cfg.autoJit && isProviderConfigured(cfg)) {
 							let untrackStartAbort = null;
 							try {
 								const docKey = await getDocKey(ownerReader);
@@ -1478,7 +1528,9 @@ function attachReadAloudHooks(reader) {
 									if (mods.isCliProtocol(cfg.protocol) && cfg.prefetchPages > 0) {
 										const pdfInfo = getPdfApp(ownerReader);
 										const numPages = Number(pdfInfo?.app?.pdfDocument?.numPages) || 0;
-										if (startPage + 1 < numPages) startupPages.add(startPage + 1);
+										if (startPage + 1 < numPages && !activeJobCoversPage(ownerReader, startPage + 1)) {
+											startupPages.add(startPage + 1);
+										}
 									}
 									const startAbort = createAbortController();
 									untrackStartAbort = trackAbortController(ownerReader, startAbort);
@@ -1494,7 +1546,7 @@ function attachReadAloudHooks(reader) {
 								}
 							} finally {
 								if (untrackStartAbort) untrackStartAbort();
-								setToolbarBusy(ownerReader, false);
+								if (!activeJobs.has(ownerReader)) setToolbarBusy(ownerReader, false);
 							}
 						}
 
@@ -1607,6 +1659,10 @@ async function updateToolbarBadge(reader) {
 		if (stylesInfo.tableStyle.styleHash !== stylesInfo.formulaStyle.styleHash) {
 			const tableEntries = await cacheStore.getStyleEntries(docKey, stylesInfo.tableStyle.styleHash);
 			count += Object.keys(tableEntries).length;
+		}
+		if (cfg.includeImages) {
+			const imageEntries = await cacheStore.getStyleEntries(docKey, stylesInfo.imageStyle.styleHash);
+			count += Object.keys(imageEntries).length;
 		}
 		ui.dot.dataset.cached = count > 0 ? "1" : "0";
 		if (!ui.busy) {
@@ -1989,6 +2045,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		ev.stopPropagation();
 		styleMenu.style.display = "none";
 		tableStyleMenu.style.display = "none";
+		imageStyleMenu.style.display = "none";
 		regenMenu.style.display = "none";
 		if (modelMenu.style.display !== "block") {
 			renderModelMenu();
@@ -2025,8 +2082,20 @@ async function togglePopover(reader, doc, anchorBtn) {
 	]);
 	const tableStyleMenu = h(doc, "div", { className: "tfm-menu" });
 
+	let selectedImageStyleId = getConfig().imageStylePreset;
+	const imageStyleBtnLabel = h(doc, "span", {
+		className: "tfm-select-label",
+		textContent: (mods.IMAGE_STYLE_PRESETS[selectedImageStyleId] || mods.IMAGE_STYLE_PRESETS.explain).label,
+	});
+	const imageStyleBtn = h(doc, "button", { type: "button", className: "tfm-select-btn" }, [
+		imageStyleBtnLabel,
+		h(doc, "span", { textContent: "▾", style: { opacity: "0.55", flexShrink: "0" } }),
+	]);
+	const imageStyleMenu = h(doc, "div", { className: "tfm-menu" });
+
 	let onStyleSelected = null;
 	let onTableStyleSelected = null;
+	let onImageStyleSelected = null;
 	const renderStyleMenuItems = () => {
 		styleMenu.replaceChildren();
 		for (const id of mods.STYLE_ORDER) {
@@ -2055,12 +2124,28 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}));
 		}
 	};
+	const renderImageStyleMenuItems = () => {
+		imageStyleMenu.replaceChildren();
+		for (const id of mods.IMAGE_STYLE_ORDER) {
+			const isCur = id === selectedImageStyleId;
+			imageStyleMenu.append(makeMenuItem(mods.IMAGE_STYLE_PRESETS[id].label, isCur, (ev) => {
+				ev.stopPropagation();
+				selectedImageStyleId = id;
+				imageStyleBtnLabel.textContent = mods.IMAGE_STYLE_PRESETS[id].label;
+				imageStyleMenu.style.display = "none";
+				renderImageStyleMenuItems();
+				if (onImageStyleSelected) onImageStyleSelected(id);
+			}));
+		}
+	};
 	renderStyleMenuItems();
 	renderTableStyleMenuItems();
+	renderImageStyleMenuItems();
 	styleBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
 		tableStyleMenu.style.display = "none";
+		imageStyleMenu.style.display = "none";
 		regenMenu.style.display = "none";
 		styleMenu.style.display = styleMenu.style.display === "block" ? "none" : "block";
 	});
@@ -2068,12 +2153,22 @@ async function togglePopover(reader, doc, anchorBtn) {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
 		styleMenu.style.display = "none";
+		imageStyleMenu.style.display = "none";
 		regenMenu.style.display = "none";
 		tableStyleMenu.style.display = tableStyleMenu.style.display === "block" ? "none" : "block";
+	});
+	imageStyleBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		modelMenu.style.display = "none";
+		styleMenu.style.display = "none";
+		tableStyleMenu.style.display = "none";
+		regenMenu.style.display = "none";
+		imageStyleMenu.style.display = imageStyleMenu.style.display === "block" ? "none" : "block";
 	});
 	panel.addEventListener("click", () => {
 		styleMenu.style.display = "none";
 		tableStyleMenu.style.display = "none";
+		imageStyleMenu.style.display = "none";
 		modelMenu.style.display = "none";
 		regenMenu.style.display = "none";
 	});
@@ -2090,6 +2185,14 @@ async function togglePopover(reader, doc, anchorBtn) {
 		h(doc, "span", { className: "tfm-field-label", textContent: "Tables" }),
 		tableStyleWrap,
 	]);
+	const imageStyleWrap = h(doc, "div", { style: { position: "relative", minWidth: "0" } }, [imageStyleBtn, imageStyleMenu]);
+	const imageStyleRow = h(doc, "div", {
+		className: "tfm-field-grid",
+		style: { marginTop: "7px", display: getConfig().includeImages ? "" : "none" },
+	}, [
+		h(doc, "span", { className: "tfm-field-label", textContent: "Figures" }),
+		imageStyleWrap,
+	]);
 
 	const jitCb = h(doc, "input", { type: "checkbox", style: { margin: "0", accentColor: "#2563eb" } });
 	jitCb.checked = getConfig().autoJit;
@@ -2098,7 +2201,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		style: { display: "flex", alignItems: "center", gap: "7px", marginTop: "9px", fontSize: "12px", cursor: "pointer" },
 	}, [jitCb, "Auto-enhance while listening"]);
 
-	const configSec = h(doc, "div", { className: "tfm-sec" }, [modelRow, customModelRow, styleRow, tableStyleRow, jitRow]);
+	const configSec = h(doc, "div", { className: "tfm-sec" }, [modelRow, customModelRow, styleRow, tableStyleRow, imageStyleRow, jitRow]);
 
 	// --- Section 3: Pre-cache Actions OR Active Progress Card ---
 	const precacheWrap = h(doc, "div");
@@ -2140,6 +2243,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		modelMenu.style.display = "none";
 		styleMenu.style.display = "none";
 		tableStyleMenu.style.display = "none";
+		imageStyleMenu.style.display = "none";
 		regenMenu.style.display = regenMenu.style.display === "block" ? "none" : "block";
 	});
 	const regenWrap = h(doc, "div", { style: { position: "relative", display: "none" } }, [regenBtn, regenMenu]);
@@ -2316,7 +2420,12 @@ async function togglePopover(reader, doc, anchorBtn) {
 		className: "tfm-muted tfm-tabular",
 		style: { fontSize: "10.5px", display: "none" },
 	});
-	progressWrap.append(progressTop, progressTrack, progressTokEl);
+	const progressHintEl = h(doc, "div", {
+		className: "tfm-muted",
+		style: { fontSize: "10.5px" },
+		textContent: "Already enhanced pages are ready for Read Aloud now.",
+	});
+	progressWrap.append(progressTop, progressTrack, progressTokEl, progressHintEl);
 
 	const statusNoteEl = h(doc, "div", { className: "tfm-status-note" });
 	const errorEl = h(doc, "div", { className: "tfm-error" });
@@ -2459,12 +2568,15 @@ async function togglePopover(reader, doc, anchorBtn) {
 			const docKey = await getDocKey(reader);
 			const stylesInfo = resolveStylesForConfig(cfg);
 			const cachedRecords = await loadCachedRecordsForItems(docKey, allFormulas, stylesInfo);
-			const docUsage = await loadCombinedStyleUsage(docKey, stylesInfo);
+			const docUsage = await loadCombinedStyleUsage(docKey, stylesInfo, cfg);
 			tableStyleRow.style.display = cfg.includeTables ? "" : "none";
+			imageStyleRow.style.display = cfg.includeImages ? "" : "none";
 			selectedStyleId = cfg.stylePreset;
 			styleBtnLabel.textContent = (mods.STYLE_PRESETS[selectedStyleId] || mods.STYLE_PRESETS.natural).label;
 			selectedTableStyleId = cfg.tableStylePreset;
 			tableStyleBtnLabel.textContent = (mods.TABLE_STYLE_PRESETS[selectedTableStyleId] || mods.TABLE_STYLE_PRESETS.explain).label;
+			selectedImageStyleId = cfg.imageStylePreset;
+			imageStyleBtnLabel.textContent = (mods.IMAGE_STYLE_PRESETS[selectedImageStyleId] || mods.IMAGE_STYLE_PRESETS.explain).label;
 			const cachedCount = allFormulas.filter((f) => Object.prototype.hasOwnProperty.call(cachedRecords, f.key)).length;
 			const mathPages = new Set(allFormulas.map((f) => f.pageIndex));
 			const curPage = getCurrentPageIndex(reader);
@@ -2474,9 +2586,11 @@ async function togglePopover(reader, doc, anchorBtn) {
 			const end5 = Math.min(numPages, curPage + 5);
 
 			const tableTotal = allFormulas.filter((f) => f.kind === "table").length;
+			const imageTotal = allFormulas.filter((f) => f.kind === "image").length;
 			const pct = allFormulas.length ? Math.round((cachedCount / allFormulas.length) * 100) : 100;
 			const parts = [`${cachedCount} / ${allFormulas.length} enhanced`];
 			if (tableTotal > 0) parts.push(`${tableTotal} table${tableTotal === 1 ? "" : "s"}`);
+			if (imageTotal > 0) parts.push(`${imageTotal} figure${imageTotal === 1 ? "" : "s"}`);
 			parts.push(`${mathPages.size} pp`);
 			summaryTextEl.textContent = parts.join(" · ");
 			summaryPctEl.textContent = allFormulas.length ? `${pct}%` : "";
@@ -2518,6 +2632,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 				errorEl.style.display = "block";
 			}
 
+			// Preserve an open inline edit textarea during live background refreshes
+			if (previewList.querySelector("textarea")) return;
 			previewList.replaceChildren();
 			if (!pageFormulas.length) {
 				previewList.append(h(doc, "div", {
@@ -2533,9 +2649,9 @@ async function togglePopover(reader, doc, anchorBtn) {
 				const spoken = rec ? rec.spokenText : undefined;
 				const badge = h(doc, "span", {
 					className: "tfm-badge",
-					textContent: f.kind === "table" ? "TABLE" : f.kind === "display" ? "DISPLAY" : "INLINE",
+					textContent: f.kind === "table" ? "TABLE" : f.kind === "image" ? "FIGURE" : f.kind === "display" ? "DISPLAY" : "INLINE",
 					style: {
-						background: f.kind === "table" ? "#7c3aed" : f.kind === "display" ? "#1d4ed8" : "#0f766e",
+						background: f.kind === "table" ? "#7c3aed" : f.kind === "image" ? "#d97706" : f.kind === "display" ? "#1d4ed8" : "#0f766e",
 					},
 				});
 				const rawTextSpan = h(doc, "span", {
@@ -2598,7 +2714,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 						textContent: "Save",
 						style: { fontSize: "11px", padding: "3px 9px", marginTop: "4px" },
 						onClick: async () => {
-							const targetStyle = f.kind === "table" ? stylesInfo.tableStyle : stylesInfo.formulaStyle;
+							const targetStyle = getStyleForKind(f.kind, stylesInfo);
 							await cacheStore.putFormulas(docKey, targetStyle.styleHash, [{
 								key: f.key,
 								kind: f.kind,
@@ -2674,8 +2790,30 @@ async function togglePopover(reader, doc, anchorBtn) {
 		modelBtn.disabled = isRunning;
 		styleBtn.disabled = isRunning;
 		tableStyleBtn.disabled = isRunning;
+		imageStyleBtn.disabled = isRunning;
+		clearCacheBtn.disabled = isRunning;
 		cancelBtn.disabled = false;
 		if (isRunning) statusNoteEl.style.display = "none";
+	}
+
+	let liveRefreshInFlight = false;
+	let liveRefreshQueued = false;
+	async function scheduleLiveRefresh() {
+		if (isDead(panel)) return;
+		if (liveRefreshInFlight) {
+			liveRefreshQueued = true;
+			return;
+		}
+		liveRefreshInFlight = true;
+		try {
+			await refreshView();
+		} finally {
+			liveRefreshInFlight = false;
+			if (liveRefreshQueued && !isDead(panel)) {
+				liveRefreshQueued = false;
+				scheduleLiveRefresh();
+			}
+		}
 	}
 
 	function attachToRunningJob(job) {
@@ -2684,7 +2822,9 @@ async function togglePopover(reader, doc, anchorBtn) {
 		if (job.lastProgress) renderProgress(job.lastProgress);
 		const listener = (ev) => {
 			if (ev.type === "progress") renderProgress(ev.progress);
-			else if (ev.type === "error") {
+			else if (ev.type === "batch") {
+				scheduleLiveRefresh();
+			} else if (ev.type === "error") {
 				if (!isDead(errorEl)) {
 					errorEl.textContent = ev.message;
 					errorEl.style.display = "block";
@@ -2703,7 +2843,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 				}
 			} else if (ev.type === "finished") {
 				setJobControlsRunning(false);
-				if (!isDead(panel)) refreshView();
+				if (!isDead(panel)) scheduleLiveRefresh();
 			}
 		};
 		job.listeners.add(listener);
@@ -2727,6 +2867,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 		const untrackAbort = trackAbortController(reader, abortController);
 		const job = {
 			abortController,
+			pageFilter: pageFilter instanceof Set ? new Set(pageFilter) : null,
+			prioritizePage: null,
 			lastProgress: { phase: "preparing" },
 			listeners: new Set(),
 			emit(ev) {
@@ -2743,10 +2885,16 @@ async function togglePopover(reader, doc, anchorBtn) {
 		try {
 			const res = await enhanceReaderFormulas(reader, {
 				pageFilter,
+				startPage: pageFilter === null ? getCurrentPageIndex(reader) : null,
 				force: !!jobOpts.force,
 				formulaKeys: jobOpts.formulaKeys || null,
 				skipLocalLexicon: !!jobOpts.skipLocalLexicon,
 				signal: abortController.signal,
+				onQueueReady: (prioritizeFn) => { job.prioritizePage = prioritizeFn; },
+				onBatchSaved: ({ pages, count }) => {
+					updateToolbarBadge(reader);
+					job.emit({ type: "batch", pages, count });
+				},
 				onProgress: (p) => job.emit({ type: "progress", progress: p }),
 			});
 			await updateToolbarBadge(reader);
@@ -2804,6 +2952,11 @@ async function togglePopover(reader, doc, anchorBtn) {
 	};
 	onTableStyleSelected = async (tableStyleId) => {
 		setPref("tableStylePreset", tableStyleId);
+		await updateToolbarBadge(reader);
+		await refreshView();
+	};
+	onImageStyleSelected = async (imageStyleId) => {
+		setPref("imageStylePreset", imageStyleId);
 		await updateToolbarBadge(reader);
 		await refreshView();
 	};

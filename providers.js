@@ -659,11 +659,14 @@ function estimateBatchTokenUsage(items, options = {}) {
 	let inlineUnique = 0;
 	let displayCount = 0;
 	let tableCount = 0;
+	let imageCount = 0;
 	let dedupEst = 0;
 	const seenInlineRaw = new Set(force ? [] : cachedInlineRaw);
 	for (const f of aiCandidates) {
 		if (f.kind === "table") {
 			tableCount++;
+		} else if (f.kind === "image") {
+			imageCount++;
 		} else if (f.kind === "display") {
 			displayCount++;
 		} else {
@@ -677,7 +680,7 @@ function estimateBatchTokenUsage(items, options = {}) {
 		}
 	}
 
-	const uniqueAiCount = inlineUnique + displayCount + tableCount;
+	const uniqueAiCount = inlineUnique + displayCount + tableCount + imageCount;
 	if (!uniqueAiCount) {
 		return {
 			totalItems: list.length,
@@ -696,18 +699,19 @@ function estimateBatchTokenUsage(items, options = {}) {
 	}
 
 	const batchSize = Math.max(4, Math.min(48, Number(cfg.batchSize) || 28));
-	const effectiveSlots = inlineUnique + displayCount * 2.5 + tableCount * 6;
+	const effectiveSlots = inlineUnique + displayCount * 2.5 + tableCount * 6 + imageCount * 12;
 	const sheets = Math.max(1, Math.ceil(Math.max(effectiveSlots, uniqueAiCount) / batchSize));
 	const sheetsPerCall = isCliProtocol(cfg.protocol) ? 3 : 1;
 	const calls = Math.max(1, Math.ceil(sheets / sheetsPerCall));
 
 	const hasTables = tableCount > 0;
-	const sysLen = buildSys ? buildSys(cfg, { hasTables }).length : (hasTables ? 1300 : 850);
+	const hasImages = imageCount > 0;
+	const sysLen = buildSys ? buildSys(cfg, { hasTables, hasImages }).length : (850 + (hasTables ? 450 : 0) + (hasImages ? 480 : 0));
 	const sysTokens = Math.ceil(sysLen / 4);
 	const userTokens = Math.ceil(uniqueAiCount * 16 + calls * 18);
 	const imgTokens = sheets * 750;
 	const inputTokens = calls * sysTokens + userTokens + imgTokens;
-	const outputTokens = inlineUnique * 14 + displayCount * 42 + tableCount * 95;
+	const outputTokens = inlineUnique * 14 + displayCount * 42 + tableCount * 95 + imageCount * 105;
 	const totalTokens = inputTokens + outputTokens;
 
 	return {

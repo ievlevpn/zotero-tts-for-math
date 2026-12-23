@@ -53,7 +53,7 @@
 	</groupbox>
 
 	<groupbox>
-		<html:h2>Spoken Style (Formulas &amp; Tables)</html:h2>
+		<html:h2>Spoken Style (Formulas, Tables &amp; Figures)</html:h2>
 		<html:div class="tfm-grid">
 			<html:label for="tfm-style-preset">Formula style</html:label>
 			<menulist id="tfm-style-preset" native="true"><menupopup/></menulist>
@@ -69,11 +69,24 @@
 
 			<html:label for="tfm-table-custom-prompt">Table instructions</html:label>
 			<html:textarea id="tfm-table-custom-prompt" rows="3"></html:textarea>
-
-			<html:label for="tfm-extra-instructions">Extra instructions</html:label>
-			<html:input id="tfm-extra-instructions" type="text" placeholder="Applies to both: e.g. 'Speak in Russian' or 'Say norm of x instead of double bar x'"/>
 		</html:div>
 		<html:p id="tfm-table-style-summary" class="tfm-hint"></html:p>
+
+		<html:div id="tfm-image-style-wrap" style="margin-top: 10px;">
+			<html:div class="tfm-grid">
+				<html:label for="tfm-image-style-preset">Figure style</html:label>
+				<menulist id="tfm-image-style-preset" native="true"><menupopup/></menulist>
+
+				<html:label for="tfm-image-custom-prompt">Figure instructions</html:label>
+				<html:textarea id="tfm-image-custom-prompt" rows="3"></html:textarea>
+			</html:div>
+			<html:p id="tfm-image-style-summary" class="tfm-hint"></html:p>
+		</html:div>
+
+		<html:div class="tfm-grid" style="margin-top: 10px;">
+			<html:label for="tfm-extra-instructions">Extra instructions</html:label>
+			<html:input id="tfm-extra-instructions" type="text" placeholder="Applies to all: e.g. 'Speak in Russian' or 'Say norm of x instead of double bar x'"/>
+		</html:div>
 		<html:div class="tfm-actions">
 			<html:button id="tfm-style-reset" type="button">Reset styles to defaults</html:button>
 		</html:div>
@@ -86,6 +99,7 @@
 			<html:label class="tfm-check"><html:input id="tfm-include-display" type="checkbox"/> Enhance display equations</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-include-inline" type="checkbox"/> Enhance inline formulas inside paragraphs</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-include-tables" type="checkbox"/> Enhance tables (narrate tables cleanly instead of garbled cells; keep "Skip PDF tables" off in OpenReader)</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-include-images" type="checkbox"/> Enhance figures &amp; images (optional, off by default — describes charts and diagrams; uses more vision tokens)</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-local-lexicon" type="checkbox"/> Use local math lexicon for simple inline symbols (0 tokens, consistent English phonetics)</html:label>
 			<html:label class="tfm-check"><html:input id="tfm-auto-jit" type="checkbox"/> Auto-enhance uncached pages just-in-time during Read Aloud</html:label>
 		</html:div>

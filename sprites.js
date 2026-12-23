@@ -32,6 +32,7 @@ const MAX_VISUAL_HAMMING = 3;
 
 function paddingPtsFor(kind) {
 	if (kind === "table") return { left: 8, right: 8, top: 6, bottom: 8 };
+	if (kind === "image") return { left: 6, right: 6, top: 6, bottom: 6 };
 	return kind === "display"
 		? { left: 10, right: 10, top: 8, bottom: 11 }
 		: { left: 5, right: 5, top: 4, bottom: 5 };
@@ -111,7 +112,7 @@ function planContactSheetBatches(crops, options = {}) {
 		const drawH = Math.max(1, Math.round(crop.height * scale));
 		const cellW = BADGE_W + BADGE_GAP + drawW + CELL_PAD_X;
 		const cellH = Math.max(MIN_ROW_HEIGHT, drawH + CELL_PAD_Y * 2);
-		const isDisplay = crop.formula?.kind === "display" || crop.formula?.kind === "table" || cellW > maxSheetWidth * 0.58;
+		const isDisplay = crop.formula?.kind === "display" || crop.formula?.kind === "table" || crop.formula?.kind === "image" || cellW > maxSheetWidth * 0.58;
 
 		if (!cur || cur.items.length >= maxItems) {
 			startBatch();
@@ -502,12 +503,14 @@ function drawContactSheet(doc, batch) {
 		}
 		lastRowY = item.y;
 
-		// High-contrast compact badge pill on the left of each crop (blue=display, teal=inline, purple=table)
+		// High-contrast compact badge pill on the left of each crop (blue=display, teal=inline, purple=table, orange=figure)
 		const pillX = item.x;
 		const pillY = item.y + Math.round((item.rowH - BADGE_H) / 2);
 		ctx.fillStyle = item.formula.kind === "table"
 			? "#7c3aed"
-			: item.formula.kind === "display" ? "#1d4ed8" : "#0f766e";
+			: item.formula.kind === "image"
+				? "#d97706"
+				: item.formula.kind === "display" ? "#1d4ed8" : "#0f766e";
 		drawRoundedRect(ctx, pillX, pillY, BADGE_W, BADGE_H, 4);
 		ctx.fill();
 

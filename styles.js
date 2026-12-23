@@ -174,20 +174,93 @@ function resolveTableStylePrompt(config = {}, resolvedFormulaStyle = null) {
 	};
 }
 
+const IMAGE_STYLE_RULES = {
+	explain: "For orange figure/image crops (G): if the image is a decorative publisher logo, watermark, banner, or tiny icon rather than a scientific figure/chart/diagram, return \"\". Otherwise do NOT repeat any Caption given in context verbatim; explain and reflect on the figure like a researcher presenting it in a talk (3–5 clear spoken sentences): state what the plot, diagram, or visual depicts, describe key trends, comparisons, or structural relationships, and finish with a brief 1-sentence reflection on what it shows. Verbalize all math symbols and units.",
+	summary: "For orange figure/image crops (G): return \"\" for decorative publisher logos, watermarks, or icons. Otherwise, without repeating any Caption verbatim, give a concise 2–3 sentence spoken overview of what the figure depicts and its main takeaway. Verbalize all math symbols and units.",
+	detailed: "For orange figure/image crops (G): return \"\" for decorative publisher logos, watermarks, or icons. Otherwise, without repeating any Caption verbatim, give a thorough accessible description of the figure's layout, axes/labels/legends or diagram components, visual patterns, and key values in plain spoken words.",
+	brief: "For orange figure/image crops (G): return \"\" for decorative logos/icons. Otherwise, without repeating the caption, summarize what the figure shows in one short spoken sentence (under 25 words).",
+	custom: "For orange figure/image crops (G): return \"\" for decorative logos/icons. Otherwise, without repeating any Caption verbatim, describe the figure clearly for TTS in plain spoken words.",
+};
+
+const IMAGE_STYLE_PRESETS = {
+	explain: {
+		id: "explain",
+		label: "Explain & Reflect",
+		summary: "Explains what the figure or plot shows, highlights key trends and visual structure, and reflects on the takeaway.",
+		instructions: IMAGE_STYLE_RULES.explain,
+	},
+	summary: {
+		id: "summary",
+		label: "Key Takeaways",
+		summary: "Concise 2–3 sentence overview of what the figure depicts and its main finding.",
+		instructions: IMAGE_STYLE_RULES.summary,
+	},
+	detailed: {
+		id: "detailed",
+		label: "Detailed / Accessible",
+		summary: "Alt-text style description covering layout, axes, legends, components, and trends.",
+		instructions: IMAGE_STYLE_RULES.detailed,
+	},
+	brief: {
+		id: "brief",
+		label: "Brief / Skim",
+		summary: "One short spoken sentence capturing what the figure shows.",
+		instructions: IMAGE_STYLE_RULES.brief,
+	},
+	custom: {
+		id: "custom",
+		label: "Custom Figure Prompt",
+		summary: "Use your own custom instructions specifically for figures and images.",
+		instructions: IMAGE_STYLE_RULES.custom,
+	},
+};
+
+const IMAGE_STYLE_ORDER = ["explain", "summary", "detailed", "brief", "custom"];
+
+function resolveImageStylePrompt(config = {}) {
+	const rawId = config.imageStylePreset;
+	const presetId = IMAGE_STYLE_PRESETS[rawId] ? rawId : "explain";
+	const preset = IMAGE_STYLE_PRESETS[presetId];
+	const base = presetId === "custom" && typeof config.imageCustomPrompt === "string" && config.imageCustomPrompt.trim()
+		? config.imageCustomPrompt.trim()
+		: preset.instructions;
+	const extra = typeof config.extraInstructions === "string" ? config.extraInstructions.trim() : "";
+	const full = extra ? `${base}\n\nAdditional user preferences:\n${extra}` : base;
+	return {
+		presetId,
+		label: preset.label,
+		prompt: base,
+		styleHash: `fig-${presetId}-${fnv1aHex(full)}`,
+	};
+}
+
 function buildSystemPrompt(styleConfig, options = {}) {
 	const resolved = resolveStylePrompt(styleConfig);
 	const hasTables = !!options.hasTables;
-	const badgeLegend = hasTables
-		? "blue=display math, teal=inline math, purple=table"
-		: "blue=display, teal=inline";
+	const hasImages = !!options.hasImages;
+	const subjectParts = ["formulas"];
+	if (hasTables) subjectParts.push("tables");
+	if (hasImages) subjectParts.push("figures");
+	const subject = subjectParts.length === 1
+		? subjectParts[0]
+		: subjectParts.length === 2
+			? `${subjectParts[0]} and ${subjectParts[1]}`
+			: `${subjectParts[0]}, ${subjectParts[1]}, and ${subjectParts[2]}`;
+	const badgeParts = [hasTables || hasImages ? "blue=display math" : "blue=display", hasTables || hasImages ? "teal=inline math" : "teal=inline"];
+	if (hasTables) badgeParts.push("purple=table");
+	if (hasImages) badgeParts.push("orange=figure");
 	const parts = [
-		`Transcribe cropped PDF ${hasTables ? "formulas and tables" : "formulas"} ([F1], [F2], ...; ${badgeLegend}) for TTS. Context shows [F] where the item sits.`,
+		`Transcribe cropped PDF ${subject} ([F1], [F2], ...; ${badgeParts.join(", ")}) for TTS. Context shows [F] where the item sits.`,
 		"",
 		resolved.prompt,
 	];
 	if (hasTables) {
 		const resolvedTable = resolveTableStylePrompt(styleConfig, resolved);
 		parts.push("", resolvedTable.prompt);
+	}
+	if (hasImages) {
+		const resolvedImage = resolveImageStylePrompt(styleConfig);
+		parts.push("", resolvedImage.prompt);
 	}
 	parts.push(
 		"",
@@ -258,7 +331,7 @@ function buildBatchUserPrompt(items, options = {}) {
 	}
 	lines.push(`Transcribe ${first}..${last} as JSON:`);
 	for (const item of items) {
-		const tag = item.kind === "table" ? "T" : item.kind === "display" ? "D" : "I";
+		const tag = item.kind === "table" ? "T" : item.kind === "image" ? "G" : item.kind === "display" ? "D" : "I";
 		lines.push(item.context ? `${item.badge}(${tag}): ${item.context}` : `${item.badge}(${tag})`);
 	}
 	return lines.join("\n");
@@ -312,9 +385,12 @@ if (typeof module !== "undefined" && module.exports) {
 		STYLE_ORDER,
 		TABLE_STYLE_PRESETS,
 		TABLE_STYLE_ORDER,
+		IMAGE_STYLE_PRESETS,
+		IMAGE_STYLE_ORDER,
 		fnv1aHex,
 		resolveStylePrompt,
 		resolveTableStylePrompt,
+		resolveImageStylePrompt,
 		buildSystemPrompt,
 		buildBatchNotationGlossary,
 		buildBatchUserPrompt,

@@ -314,6 +314,16 @@ function isIsolatedHebrewCardinal(text, idx) {
 	return !isHebrew(prev) && !isHebrew(next);
 }
 
+function isImageLeafBlock(block) {
+	if (!block || typeof block !== "object" || block.type !== "image") return false;
+	if (!Array.isArray(block.content)) return true;
+	for (let i = 0; i < block.content.length; i++) {
+		const item = block.content[i];
+		if (item && typeof item.text !== "string") return false;
+	}
+	return true;
+}
+
 function walkLeafBlocks(content, cb, prefix = [], parentType = null) {
 	if (!Array.isArray(content)) return;
 	for (let i = 0; i < content.length; i++) {
@@ -321,7 +331,7 @@ function walkLeafBlocks(content, cb, prefix = [], parentType = null) {
 		if (!block || typeof block !== "object") continue;
 		if (block.flowClass === "excluded") continue;
 		const ref = [...prefix, i];
-		if (isLeafTextBlock(block)) {
+		if (isLeafTextBlock(block) || isImageLeafBlock(block)) {
 			cb(block, ref, parentType);
 		} else if (Array.isArray(block.content)) {
 			walkLeafBlocks(block.content, cb, ref, block.type || parentType);
@@ -1082,9 +1092,61 @@ function yieldMacrotask() {
 	return new Promise((resolve) => setTimeout(resolve, 0));
 }
 
+const MIN_FIGURE_WIDTH_PT = 60;
+const MIN_FIGURE_HEIGHT_PT = 45;
+const MIN_FIGURE_AREA_PT2 = 3500;
+
 function extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas) {
-	const { includeDisplay, includeInline, includeTables, pageFilter, options } = opts;
+	const { includeDisplay, includeInline, includeTables, includeImages, pageFilter, options } = opts;
 	const { block, ref, parentType } = leafBlocks[idx];
+
+	if (block.type === "image") {
+		if (!includeImages) return;
+		const pageRects = collectBlockPageRects(block);
+		if (!pageRects.length) return;
+		const primary = pageRects[0];
+		const primaryPage = primary[0];
+		if (pageFilter && !pageFilter.has(primaryPage)) return;
+		const w = Math.abs(primary[3] - primary[1]);
+		const h = Math.abs(primary[4] - primary[2]);
+		// Skip tiny decorative icons, rules, ORCID badges, etc.
+		if (w < MIN_FIGURE_WIDTH_PT || h < MIN_FIGURE_HEIGHT_PT || w * h < MIN_FIGURE_AREA_PT2) return;
+
+		const embeddedText = getBlockFullText(block).trim();
+		const nearbyCaption = [idx + 1, idx - 1, idx + 2, idx - 2]
+			.map((k) => (k >= 0 && k < leafBlocks.length ? leafBlocks[k].block : null))
+			.find((b) => b?.type === "caption");
+		const captionText = nearbyCaption ? getBlockFullText(nearbyCaption).trim() : "";
+		let context = captionText ? `Caption: ${captionText.slice(0, 180)}` : "";
+		if (!context) {
+			const prevBlock = idx > 0 ? leafBlocks[idx - 1].block : null;
+			const nextBlock = idx + 1 < leafBlocks.length ? leafBlocks[idx + 1].block : null;
+			const prevText = prevBlock ? getBlockFullText(prevBlock).trim().slice(-60) : "";
+			const nextText = nextBlock ? getBlockFullText(nextBlock).trim().slice(0, 50) : "";
+			context = [prevText && `…${prevText}`, "[F]", nextText && `${nextText}…`].filter(Boolean).join(" ");
+		}
+
+		const rectSig = `img:${primaryPage}:${Math.round(primary[1])},${Math.round(primary[2])},${Math.round(primary[3])},${Math.round(primary[4])}`;
+		const key = makeFormulaKey(ref, 0, Math.round(w) + Math.round(h), embeddedText || rectSig);
+		const labelText = captionText
+			? captionText.slice(0, 72)
+			: embeddedText
+				? embeddedText.slice(0, 72)
+				: `Figure (p. ${primaryPage + 1})`;
+		formulas.push({
+			key,
+			kind: "image",
+			pageIndex: primaryPage,
+			blockRef: [...ref],
+			start: 0,
+			end: embeddedText.length,
+			rawText: labelText,
+			pageRects,
+			cropRect: primary,
+			context,
+		});
+		return;
+	}
 
 	if (block.type === "table") {
 		if (!includeTables) return;
@@ -1196,14 +1258,15 @@ function extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas) {
 	}
 }
 
-// Find all formulas (and optionally tables) in an SDT structure.
-// options: { includeDisplay = true, includeInline = true, includeTables = true, pageFilter = null (Set<number> or null) }
+// Find all formulas (and optionally tables / figures) in an SDT structure.
+// options: { includeDisplay = true, includeInline = true, includeTables = true, includeImages = false, pageFilter = null }
 function extractFormulasFromSDT(structure, options = {}) {
 	if (!structure || !Array.isArray(structure.content)) return [];
 	const opts = {
 		includeDisplay: options.includeDisplay !== false,
 		includeInline: options.includeInline !== false,
 		includeTables: options.includeTables !== false,
+		includeImages: !!options.includeImages,
 		pageFilter: options.pageFilter || null,
 		options,
 	};
@@ -1230,6 +1293,7 @@ async function extractFormulasFromSDTAsync(structure, options = {}) {
 		includeDisplay: options.includeDisplay !== false,
 		includeInline: options.includeInline !== false,
 		includeTables: options.includeTables !== false,
+		includeImages: !!options.includeImages,
 		pageFilter: options.pageFilter || null,
 		options,
 	};
@@ -1534,7 +1598,7 @@ function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, co
 	const unmaskInternalRefs = overlayOpts.unmaskInternalRefs !== false;
 	const findProseFixes = overlayOpts.findProseFixes || null;
 	const originalContent = block.content;
-	const wholeBlockEntry = entries.find((e) => e.formula.kind === "display" || e.formula.kind === "table");
+	const wholeBlockEntry = entries.find((e) => e.formula.kind === "display" || e.formula.kind === "table" || e.formula.kind === "image");
 
 	if (wholeBlockEntry) {
 		const spoken = wholeBlockEntry.spokenText.trim();
@@ -1546,6 +1610,7 @@ function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, co
 		block.content = clone(newContent);
 		touchedBlocks.add(block);
 		if (wholeBlockEntry.formula.kind === "table") counts.tableApplied++;
+		else if (wholeBlockEntry.formula.kind === "image") counts.imageApplied++;
 		else counts.displayApplied++;
 	} else {
 		const replacements = entries.map((e) => ({
@@ -1629,9 +1694,10 @@ function makeOverlayResult(savedBlocks, counts) {
 		displayApplied: counts.displayApplied,
 		inlineApplied: counts.inlineApplied,
 		tableApplied: counts.tableApplied,
+		imageApplied: counts.imageApplied,
 		unmaskedRefs: counts.unmaskedRefs,
 		proseFixed: counts.proseFixed,
-		totalApplied: counts.displayApplied + counts.inlineApplied + counts.tableApplied,
+		totalApplied: counts.displayApplied + counts.inlineApplied + counts.tableApplied + counts.imageApplied,
 		restore,
 	};
 }
@@ -1643,7 +1709,7 @@ function makeOverlayResult(savedBlocks, counts) {
 function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options = {}) {
 	const clone = options.clone || ((v) => v);
 	const savedBlocks = [];
-	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0, proseFixed: 0 };
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, imageApplied: 0, unmaskedRefs: 0, proseFixed: 0 };
 	const touchedBlocks = new Set();
 	const unmaskInternalRefs = options.unmaskInternalRefs !== false;
 	const findProseFixes = typeof options.findProseFixes === "function" ? options.findProseFixes : null;
@@ -1670,7 +1736,7 @@ async function applyDescriptionsToSDTAsync(structure, formulas, descriptionsByKe
 	const clone = options.clone || ((v) => v);
 	const yieldEvery = Math.max(16, Number(options.yieldEvery) || 120);
 	const savedBlocks = [];
-	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0, proseFixed: 0 };
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, imageApplied: 0, unmaskedRefs: 0, proseFixed: 0 };
 	const touchedBlocks = new Set();
 	const unmaskInternalRefs = options.unmaskInternalRefs !== false;
 	const findProseFixes = typeof options.findProseFixes === "function" ? options.findProseFixes : null;
@@ -1748,6 +1814,110 @@ function replaceInlineInSegmentText(segText, rawText, spokenText, context = "") 
 	return segText.replace(re, spokenText);
 }
 
+// Rotate a list of page indices so pages >= startPage come first (ascending),
+// followed by earlier pages < startPage (ascending). Keeps "Whole PDF" jobs
+// prioritizing the page the user is reading right now.
+function orderPageIndicesFromStart(pageIndices, startPage) {
+	const unique = [...new Set(pageIndices)]
+		.filter((p) => Number.isInteger(p) && p >= 0)
+		.sort((a, b) => a - b);
+	if (!unique.length || !Number.isInteger(startPage)) return unique;
+	const split = unique.findIndex((p) => p >= startPage);
+	if (split <= 0) return unique;
+	return [...unique.slice(split), ...unique.slice(0, split)];
+}
+
+function posMatchesBlockRef(posStart, blockRef) {
+	if (!Array.isArray(posStart) || !Array.isArray(blockRef) || !blockRef.length || posStart.length < blockRef.length) {
+		return false;
+	}
+	for (let k = 0; k < blockRef.length; k++) {
+		if (posStart[k] !== blockRef[k]) return false;
+	}
+	return true;
+}
+
+// Hot-update upcoming unplayed Read Aloud segments on `pageIndex` in-place so
+// freshly completed background batches take effect without restarting playback.
+// Multi-segment display/table/image blocks emit the description on the first
+// matching segment and silence subsequent segments of the same blockRef.
+function hotUpdateSegmentsList(segments, activeIdx, pageIndex, descriptionsByKey, pageFormulas, opts = {}) {
+	if (!segments || !segments.length || !Array.isArray(pageFormulas) || !pageFormulas.length) return 0;
+	const unwrap = typeof opts.waive === "function" ? opts.waive : (x) => x;
+
+	const displayByTopBlock = new Map();
+	const inlineByTopBlock = new Map();
+	for (const f of pageFormulas) {
+		if (!f || !Array.isArray(f.blockRef) || !f.blockRef.length) continue;
+		const spoken = descriptionsByKey[f.key];
+		if (typeof spoken !== "string") continue;
+		const top = f.blockRef[0];
+		if (f.kind === "display" || f.kind === "table" || f.kind === "image") {
+			let list = displayByTopBlock.get(top);
+			if (!list) { list = []; displayByTopBlock.set(top, list); }
+			list.push({
+				blockRef: f.blockRef,
+				refKey: f.blockRef.join("."),
+				spoken: spoken.trim(),
+			});
+		} else {
+			let list = inlineByTopBlock.get(top);
+			if (!list) { list = []; inlineByTopBlock.set(top, list); }
+			list.push({
+				blockRef: f.blockRef,
+				rawText: f.rawText,
+				spokenText: spoken.trim(),
+				context: f.context || "",
+			});
+		}
+	}
+	if (!displayByTopBlock.size && !inlineByTopBlock.size) return 0;
+
+	const usedDisplayRefs = new Set();
+	const safeStart = activeIdx >= 0 ? activeIdx + 2 : 0;
+	let updatedCount = 0;
+
+	for (let i = safeStart; i < segments.length; i++) {
+		const seg = unwrap(segments[i]);
+		if (!seg || typeof seg.text !== "string") continue;
+		const sp = unwrap(seg.sourcePosition);
+		if (!sp || sp.pageIndex !== pageIndex) continue;
+
+		const pos = unwrap(seg.position);
+		const posStart = unwrap(pos?.start);
+		const topBlock = posStart?.[0];
+		if (!Number.isInteger(topBlock)) continue;
+
+		const displayEntries = displayByTopBlock.get(topBlock);
+		const matchedDisplay = displayEntries
+			? displayEntries.find((d) => posMatchesBlockRef(posStart, d.blockRef))
+			: null;
+
+		if (matchedDisplay) {
+			const nextText = usedDisplayRefs.has(matchedDisplay.refKey)
+				? " "
+				: (matchedDisplay.spoken || " ");
+			usedDisplayRefs.add(matchedDisplay.refKey);
+			if (seg.text !== nextText) {
+				seg.text = nextText;
+				updatedCount++;
+			}
+		} else if (inlineByTopBlock.has(topBlock)) {
+			let updated = seg.text;
+			for (const rep of inlineByTopBlock.get(topBlock)) {
+				if (!rep.rawText || !posMatchesBlockRef(posStart, rep.blockRef)) continue;
+				updated = replaceInlineInSegmentText(updated, rep.rawText, rep.spokenText, rep.context);
+			}
+			if (updated !== seg.text) {
+				seg.text = updated;
+				updatedCount++;
+			}
+		}
+	}
+
+	return updatedCount;
+}
+
 if (typeof module !== "undefined" && module.exports) {
 	module.exports = {
 		parseTextMap,
@@ -1764,6 +1934,8 @@ if (typeof module !== "undefined" && module.exports) {
 		applyDescriptionsToSDT,
 		applyDescriptionsToSDTAsync,
 		replaceInlineInSegmentText,
+		orderPageIndicesFromStart,
+		hotUpdateSegmentsList,
 		makeFormulaKey,
 		getBlockFullText,
 		isMathUnicodeCode,

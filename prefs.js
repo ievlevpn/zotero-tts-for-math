@@ -90,6 +90,10 @@
 		const tableStyleSel = el("tfm-table-style-preset");
 		const tableCustomPromptIn = el("tfm-table-custom-prompt");
 		const tableStyleSummary = el("tfm-table-style-summary");
+		const imageStyleWrap = el("tfm-image-style-wrap");
+		const imageStyleSel = el("tfm-image-style-preset");
+		const imageCustomPromptIn = el("tfm-image-custom-prompt");
+		const imageStyleSummary = el("tfm-image-style-summary");
 		const extraIn = el("tfm-extra-instructions");
 		const styleResetBtn = el("tfm-style-reset");
 
@@ -97,6 +101,7 @@
 		const displayCb = el("tfm-include-display");
 		const inlineCb = el("tfm-include-inline");
 		const tablesCb = el("tfm-include-tables");
+		const imagesCb = el("tfm-include-images");
 		const localLexiconCb = el("tfm-local-lexicon");
 		const autoJitCb = el("tfm-auto-jit");
 		const batchSizeIn = el("tfm-batch-size");
@@ -113,6 +118,7 @@
 		setMenuOptions(protocolSel, Object.entries(providers.PROTOCOL_LABELS).map(([value, label]) => ({ value, label })));
 		setMenuOptions(styleSel, styles.STYLE_ORDER.map((id) => ({ value: id, label: styles.STYLE_PRESETS[id].label })));
 		setMenuOptions(tableStyleSel, styles.TABLE_STYLE_ORDER.map((id) => ({ value: id, label: styles.TABLE_STYLE_PRESETS[id].label })));
+		setMenuOptions(imageStyleSel, styles.IMAGE_STYLE_ORDER.map((id) => ({ value: id, label: styles.IMAGE_STYLE_PRESETS[id].label })));
 
 		const llmConfigs = providers.readLlmForZoteroConfigs((k) => Zotero.Prefs.get(k, true));
 
@@ -194,6 +200,19 @@
 				? "Edit the full table prompt instructions above. Changing table style never invalidates cached formulas."
 				: `${tblPreset.summary} (Stored separately so switching table style keeps cached formulas intact.)`;
 
+			const imgPreset = styles.IMAGE_STYLE_PRESETS[cfg.imageStylePreset] || styles.IMAGE_STYLE_PRESETS.explain;
+			const resolvedImage = styles.resolveImageStylePrompt(cfg);
+			setMenuValue(imageStyleSel, imgPreset.id);
+			const isImgCustom = imgPreset.id === "custom";
+			imageCustomPromptIn.value = isImgCustom
+				? (cfg.imageCustomPrompt || imgPreset.instructions)
+				: resolvedImage.prompt;
+			imageCustomPromptIn.readOnly = !isImgCustom;
+			imageStyleSummary.textContent = isImgCustom
+				? "Edit the full figure prompt instructions above. Stored separately from formulas and tables."
+				: `${imgPreset.summary} (Decorative publisher logos/icons are skipped automatically.)`;
+			imageStyleWrap.style.display = cfg.includeImages ? "" : "none";
+
 			extraIn.value = cfg.extraInstructions || "";
 		}
 
@@ -205,6 +224,7 @@
 			displayCb.checked = cfg.includeDisplay;
 			inlineCb.checked = cfg.includeInline;
 			tablesCb.checked = cfg.includeTables;
+			imagesCb.checked = cfg.includeImages;
 			localLexiconCb.checked = cfg.useLocalLexicon;
 			autoJitCb.checked = cfg.autoJit;
 			batchSizeIn.value = String(cfg.batchSize);
@@ -319,12 +339,23 @@
 				setPref("tableCustomPrompt", tableCustomPromptIn.value);
 			}
 		});
+		imageStyleSel.addEventListener("command", () => {
+			setPref("imageStylePreset", imageStyleSel.value);
+			syncStyleUI(getConfig());
+		});
+		imageCustomPromptIn.addEventListener("change", () => {
+			if (imageStyleSel.value === "custom") {
+				setPref("imageCustomPrompt", imageCustomPromptIn.value);
+			}
+		});
 		extraIn.addEventListener("change", () => setPref("extraInstructions", extraIn.value.trim()));
 		styleResetBtn.addEventListener("click", () => {
 			setPref("stylePreset", "natural");
 			setPref("customPrompt", styles.STYLE_PRESETS.custom.instructions);
 			setPref("tableStylePreset", "explain");
 			setPref("tableCustomPrompt", styles.TABLE_STYLE_PRESETS.custom.instructions);
+			setPref("imageStylePreset", "explain");
+			setPref("imageCustomPrompt", styles.IMAGE_STYLE_PRESETS.custom.instructions);
 			setPref("extraInstructions", "");
 			syncStyleUI(getConfig());
 		});
@@ -334,6 +365,10 @@
 		displayCb.addEventListener("change", () => setPref("includeDisplay", displayCb.checked));
 		inlineCb.addEventListener("change", () => setPref("includeInline", inlineCb.checked));
 		tablesCb.addEventListener("change", () => setPref("includeTables", tablesCb.checked));
+		imagesCb.addEventListener("change", () => {
+			setPref("includeImages", imagesCb.checked);
+			syncStyleUI(getConfig());
+		});
 		localLexiconCb.addEventListener("change", () => setPref("useLocalLexicon", localLexiconCb.checked));
 		autoJitCb.addEventListener("change", () => setPref("autoJit", autoJitCb.checked));
 		batchSizeIn.addEventListener("change", () => {

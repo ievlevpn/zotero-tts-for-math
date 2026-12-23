@@ -1804,6 +1804,151 @@ test("estimateBatchTokenUsage & formatPreRunEstimate account for cache, local le
 	assert.ok(estCli.calls < estHttp.calls, "CLI 3-sheet bundling should estimate fewer calls than HTTP");
 });
 
+test("opt-in figure/image enhancement detects standalone and labeled figures, filters tiny icons, and overlays cleanly", () => {
+	const structure = {
+		content: [
+			{
+				// Tiny decorative icon (20x20 pt) -> must be skipped
+				type: "image",
+				flowClass: "auxiliary",
+				anchor: { pageRects: [[0, 72, 740, 92, 760]] },
+				content: [],
+			},
+			{
+				// Standalone graphic with EMPTY content: [] (classic Zotero SDT figure block!)
+				type: "image",
+				flowClass: "auxiliary",
+				anchor: { pageRects: [[1, 72, 420, 480, 680]] },
+				content: [],
+			},
+			{
+				type: "caption",
+				flowClass: "body",
+				content: [makeTextNode("Figure 1: Convergence rate across dimensions.", null, 1, 72, 400)],
+			},
+			{
+				// Chart with embedded axis-tick text nodes
+				type: "image",
+				flowClass: "body",
+				anchor: { pageRects: [[2, 80, 450, 460, 650]] },
+				content: [makeTextNode("0 0.5 1.0 Loss Epoch", null, 2, 80, 455)],
+			},
+		],
+	};
+
+	// Off by default!
+	assert.equal(formulas.extractFormulasFromSDT(structure).filter((f) => f.kind === "image").length, 0);
+
+	// Enabled when includeImages: true
+	const found = formulas.extractFormulasFromSDT(structure, { includeImages: true });
+	const figs = found.filter((f) => f.kind === "image");
+	assert.equal(figs.length, 2, `Expected 2 real figures (skipping tiny icon), got: ${figs.length}`);
+	assert.equal(figs[0].pageIndex, 1);
+	assert.ok(figs[0].context.includes("Caption: Figure 1: Convergence rate"));
+	assert.equal(figs[1].pageIndex, 2);
+	assert.equal(lexicon.trySpeakSimpleFormula(figs[0]), null);
+
+	// Separate fig-* cache bucket & conditional system/user prompts
+	const figStyle = styles.resolveImageStylePrompt({ imageStylePreset: "explain" });
+	assert.ok(figStyle.styleHash.startsWith("fig-explain-"));
+	const sysNoImg = styles.buildSystemPrompt({ stylePreset: "natural" }, { hasTables: false, hasImages: false });
+	const sysWithImg = styles.buildSystemPrompt({ stylePreset: "natural", imageStylePreset: "explain" }, { hasTables: false, hasImages: true });
+	assert.ok(!sysNoImg.includes("orange=figure"));
+	assert.ok(sysWithImg.includes("orange=figure"));
+	assert.ok(sysWithImg.includes("decorative publisher logo"));
+	const userPrompt = styles.buildBatchUserPrompt([{ badge: "F1", kind: "image", context: figs[0].context }]);
+	assert.ok(userPrompt.includes("F1(G): Caption: Figure 1"));
+
+	// Contact sheet planner scales figures cleanly & token estimator accounts for figures
+	const planned = sprites.planContactSheetBatches([
+		{ formula: figs[0], width: 1200, height: 900 },
+	]);
+	assert.equal(planned.length, 1);
+	assert.ok(planned[0].height <= 1040);
+	const est = providers.estimateBatchTokenUsage(figs, {
+		cfg: { protocol: "openai_chat_compat", stylePreset: "natural", imageStylePreset: "explain" },
+		buildSystemPrompt: styles.buildSystemPrompt,
+	});
+	assert.equal(est.uniqueAiCount, 2);
+	assert.ok(est.totalTokens > 800);
+
+	// Overlay populates empty standalone image block, skips "" decorative response cleanly, and restores []
+	const origEmpty = structure.content[1].content;
+	const origLabeled = structure.content[3].content;
+	const applied = formulas.applyDescriptionsToSDT(structure, found, {
+		[figs[0].key]: "The plot compares convergence rates across dimensions and shows exponential decay.",
+		[figs[1].key]: "",
+	});
+	assert.equal(applied.imageApplied, 2);
+	assert.equal(structure.content[1].content[0].text, "The plot compares convergence rates across dimensions and shows exponential decay.");
+	assert.deepEqual(structure.content[1].content[0].anchor.pageRects, [[1, 72, 420, 480, 680]]);
+	assert.equal(structure.content[3].content[0].text, " ", "empty response must turn into silent whitespace");
+
+	applied.restore();
+	assert.equal(structure.content[1].content, origEmpty);
+	assert.equal(structure.content[3].content, origLabeled);
+});
+
+test("orderPageIndicesFromStart prioritizes current page first and wraps remaining pages cleanly", () => {
+	assert.deepEqual(formulas.orderPageIndicesFromStart([5, 0, 2, 1, 4, 3, 2], 3), [3, 4, 5, 0, 1, 2]);
+	assert.deepEqual(formulas.orderPageIndicesFromStart([0, 1, 2, 3], 0), [0, 1, 2, 3]);
+	assert.deepEqual(formulas.orderPageIndicesFromStart([0, 1, 2, 3], 10), [0, 1, 2, 3]);
+	assert.deepEqual(formulas.orderPageIndicesFromStart([1, 4, 7, 9], 5), [7, 9, 1, 4]);
+	assert.deepEqual(formulas.orderPageIndicesFromStart([3, 1, 2], null), [1, 2, 3]);
+	assert.deepEqual(formulas.orderPageIndicesFromStart([], 2), []);
+});
+
+test("hotUpdateSegmentsList streams batches live without touching active playback, repeating tables, or clobbering sibling blocks", () => {
+	const mkSeg = (pageIndex, posStart, text) => ({
+		sourcePosition: { pageIndex },
+		position: { start: posStart },
+		text,
+	});
+	const segs = [
+		mkSeg(2, [0, 0], "Active sentence with α."),         // idx 0 (active)
+		mkSeg(2, [1, 0], "Next sentence with α."),           // idx 1 (active + 1, untouched)
+		mkSeg(2, [2, 0], "Upcoming sentence with α here."),  // idx 2 (inline update)
+		mkSeg(2, [3, 0], "Row 1 of table"),                  // idx 3 (table seg 1 -> spoken)
+		mkSeg(2, [3, 1], "Row 2 of table"),                  // idx 4 (table seg 2 -> silenced)
+		mkSeg(2, [5, 0, 0], "Sibling list item 1"),          // idx 5 (nested list sibling -> untouched)
+		mkSeg(2, [5, 1, 0], "x^2 + y^2 = 1"),                // idx 6 (nested display eq -> spoken)
+		mkSeg(2, [5, 2, 0], "Sibling list item 3"),          // idx 7 (nested list sibling -> untouched)
+		mkSeg(3, [2, 0], "Page 4 sentence with α here."),    // idx 8 (different page -> untouched)
+	];
+	const pageFormulas = [
+		{ key: "k0", kind: "inline", blockRef: [0], rawText: "α", context: "Active sentence with [F]." },
+		{ key: "k1", kind: "inline", blockRef: [1], rawText: "α", context: "Next sentence with [F]." },
+		{ key: "k2", kind: "inline", blockRef: [2], rawText: "α", context: "Upcoming sentence with [F] here." },
+		{ key: "k3", kind: "table", blockRef: [3], rawText: "Row 1 Row 2" },
+		{ key: "k4", kind: "display", blockRef: [5, 1], rawText: "x^2 + y^2 = 1" },
+	];
+	const desc = {
+		k0: "alpha",
+		k1: "alpha",
+		k2: "alpha",
+		k3: "The table summarizes two rows of results.",
+		k4: "x squared plus y squared equals one",
+	};
+
+	const changed = formulas.hotUpdateSegmentsList(segs, 0, 2, desc, pageFormulas);
+	assert.equal(changed, 4);
+	assert.equal(segs[0].text, "Active sentence with α.", "active segment must stay untouched");
+	assert.equal(segs[1].text, "Next sentence with α.", "activeIdx + 1 must stay untouched");
+	assert.equal(segs[2].text, "Upcoming sentence with alpha here.");
+	assert.equal(segs[3].text, "The table summarizes two rows of results.");
+	assert.equal(segs[4].text, " ", "second segment of same table must be silenced so it is not read twice");
+	assert.equal(segs[5].text, "Sibling list item 1", "sibling list item before nested equation must stay untouched");
+	assert.equal(segs[6].text, "x squared plus y squared equals one");
+	assert.equal(segs[7].text, "Sibling list item 3", "sibling list item after nested equation must stay untouched");
+	assert.equal(segs[8].text, "Page 4 sentence with α here.", "other page must stay untouched");
+
+	// When activeIdx is -1 (playback not started on a segment yet), index 0 is eligible
+	const segsUnstarted = [mkSeg(2, [0, 0], "Active sentence with α.")];
+	const changedUnstarted = formulas.hotUpdateSegmentsList(segsUnstarted, -1, 2, desc, [pageFormulas[0]]);
+	assert.equal(changedUnstarted, 1);
+	assert.equal(segsUnstarted[0].text, "Active sentence with alpha.");
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {
