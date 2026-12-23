@@ -86,8 +86,11 @@
 
 		const styleSel = el("tfm-style-preset");
 		const customPromptIn = el("tfm-custom-prompt");
-		const extraIn = el("tfm-extra-instructions");
 		const styleSummary = el("tfm-style-summary");
+		const tableStyleSel = el("tfm-table-style-preset");
+		const tableCustomPromptIn = el("tfm-table-custom-prompt");
+		const tableStyleSummary = el("tfm-table-style-summary");
+		const extraIn = el("tfm-extra-instructions");
 		const styleResetBtn = el("tfm-style-reset");
 
 		const enabledCb = el("tfm-enabled");
@@ -109,6 +112,7 @@
 		setMenuOptions(presetSel, providers.PROVIDER_PRESETS.map((p) => ({ value: p.id, label: p.label })));
 		setMenuOptions(protocolSel, Object.entries(providers.PROTOCOL_LABELS).map(([value, label]) => ({ value, label })));
 		setMenuOptions(styleSel, styles.STYLE_ORDER.map((id) => ({ value: id, label: styles.STYLE_PRESETS[id].label })));
+		setMenuOptions(tableStyleSel, styles.TABLE_STYLE_ORDER.map((id) => ({ value: id, label: styles.TABLE_STYLE_PRESETS[id].label })));
 
 		const llmConfigs = providers.readLlmForZoteroConfigs((k) => Zotero.Prefs.get(k, true));
 
@@ -174,10 +178,23 @@
 			const isCustom = preset.id === "custom";
 			customPromptIn.value = isCustom ? (cfg.customPrompt || preset.instructions) : preset.instructions;
 			customPromptIn.readOnly = !isCustom;
-			extraIn.value = cfg.extraInstructions || "";
 			styleSummary.textContent = isCustom
-				? "Edit the full prompt instructions above."
-				: `${preset.summary} (Select "Custom" to edit the base prompt, or add extra instructions below.)`;
+				? "Edit the full formula prompt instructions above."
+				: `${preset.summary} (Select "Custom" to edit the base prompt.)`;
+
+			const tblPreset = styles.TABLE_STYLE_PRESETS[cfg.tableStylePreset] || styles.TABLE_STYLE_PRESETS.explain;
+			const resolvedTable = styles.resolveTableStylePrompt(cfg);
+			setMenuValue(tableStyleSel, tblPreset.id);
+			const isTblCustom = tblPreset.id === "custom";
+			tableCustomPromptIn.value = isTblCustom
+				? (cfg.tableCustomPrompt || tblPreset.instructions)
+				: resolvedTable.prompt;
+			tableCustomPromptIn.readOnly = !isTblCustom;
+			tableStyleSummary.textContent = isTblCustom
+				? "Edit the full table prompt instructions above. Changing table style never invalidates cached formulas."
+				: `${tblPreset.summary} (Stored separately so switching table style keeps cached formulas intact.)`;
+
+			extraIn.value = cfg.extraInstructions || "";
 		}
 
 		function loadAll() {
@@ -293,10 +310,21 @@
 				setPref("customPrompt", customPromptIn.value);
 			}
 		});
+		tableStyleSel.addEventListener("command", () => {
+			setPref("tableStylePreset", tableStyleSel.value);
+			syncStyleUI(getConfig());
+		});
+		tableCustomPromptIn.addEventListener("change", () => {
+			if (tableStyleSel.value === "custom") {
+				setPref("tableCustomPrompt", tableCustomPromptIn.value);
+			}
+		});
 		extraIn.addEventListener("change", () => setPref("extraInstructions", extraIn.value.trim()));
 		styleResetBtn.addEventListener("click", () => {
 			setPref("stylePreset", "natural");
 			setPref("customPrompt", styles.STYLE_PRESETS.custom.instructions);
+			setPref("tableStylePreset", "explain");
+			setPref("tableCustomPrompt", styles.TABLE_STYLE_PRESETS.custom.instructions);
 			setPref("extraInstructions", "");
 			syncStyleUI(getConfig());
 		});

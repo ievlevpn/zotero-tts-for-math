@@ -1556,6 +1556,202 @@ test("detects inline math inside Zotero SDT list items and headings, including H
 	assert.equal(structure.content[1].content[1].content, origItem1);
 });
 
+test("keeps inline tuples and sequences with ASCII ellipses (...) or (. . .) as a single formula span", () => {
+	// `A given map g = (g^1, ..., g^k)` and spaced `. . .`
+	for (const dots of [", ..., ", ", . . . , ", ", …, "]) {
+		const block = {
+			type: "paragraph",
+			flowClass: "body",
+			content: [
+				makeTextNode("A given map ", null, 0, 72, 600),
+				makeTextNode("g", { italic: true }, 0, 140, 600),
+				makeTextNode(" = (", null, 0, 148, 600),
+				makeTextNode("g", { italic: true }, 0, 168, 600),
+				makeTextNode("1", { sup: true }, 0, 174, 605),
+				makeTextNode(dots, null, 0, 180, 600),
+				makeTextNode("g", { italic: true }, 0, 210, 600),
+				makeTextNode("k", { italic: true, sup: true }, 0, 216, 605),
+				makeTextNode(")", null, 0, 222, 600),
+			],
+		};
+		const found = formulas.detectInlineFormulasInBlock(block, [0]);
+		assert.equal(found.length, 1, `Expected 1 span for "${dots}", got: ${JSON.stringify(found.map((f) => f.rawText))}`);
+		assert.equal(found[0].rawText, `g = (g1${dots}gk)`);
+		assert.equal(found[0].styledText, `g = (g^1${dots}g^k)`);
+	}
+
+	// Index ranges with ASCII ellipsis: `For i = 1, ..., k, let y_i = 0.`
+	const rangeBlock = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [
+			makeTextNode("For ", null, 0, 72, 580),
+			makeTextNode("i", { italic: true }, 0, 96, 580),
+			makeTextNode(" = 1, ..., k, let ", null, 0, 102, 580),
+			makeTextNode("y", { italic: true }, 0, 210, 580),
+			makeTextNode("i", { italic: true, sub: true }, 0, 216, 577),
+			makeTextNode(" = 0.", null, 0, 222, 580),
+		],
+	};
+	const rangeFound = formulas.detectInlineFormulasInBlock(rangeBlock, [0]);
+	assert.deepEqual(rangeFound.map((f) => f.rawText), ["i = 1, ..., k", "yi = 0"]);
+
+	// Prose ellipses must NEVER be flagged as math, and trailing prose ellipsis is not swallowed
+	const proseBlock = {
+		type: "paragraph",
+		flowClass: "body",
+		content: [makeTextNode("Wait... what happened? And we get x", null, 0, 72, 550), makeTextNode("n", { sub: true }, 0, 280, 547), makeTextNode("...", null, 0, 286, 550)],
+	};
+	assert.deepEqual(formulas.detectInlineFormulasInBlock(proseBlock, [0]).map((f) => f.rawText), ["xn"]);
+});
+
+test("prose pronunciation overlay fixes math names/abbreviations cleanly, preserves textMap, and restores", async () => {
+	// Context-guarded Lie -> Lee without touching English verb "lie"
+	assert.equal(
+		lexicon.applyProsePronunciationsToText("Every compact Lie group and its Lie algebra lie in a Lie-algebraic family by Lie's theorem (Sophus Lie)."),
+		"Every compact Lee group and its Lee algebra lie in a Lee-algebraic family by Lee's theorem (Sophus Lee)."
+	);
+	// Mathematician names & math terms
+	assert.equal(
+		lexicon.applyProsePronunciationsToText("By Euler, Cauchy, Lebesgue, Galois, Dirichlet, Fréchet, Poincaré, and Itô, the chi-squared arXiv note holds."),
+		"By Oiler, Coshee, Lebeg, Galwah, Dirishlay, Freshay, Pwan-ka-ray, and Eeto, the kai-squared archive note holds."
+	);
+	// Abbreviations + smart sentence-ending period preservation + non-math guards
+	assert.equal(
+		lexicon.applyProsePronunciationsToText("This holds iff it converges a.e. on X and a.s. Next, w.r.t. Eq. (2.1) and Thm. 3, WLOG s.t. St. Petersburg holds."),
+		"This holds if and only if it converges almost everywhere on X and almost surely. Next, with respect to Equation (2.1) and Theorem 3, without loss of generality such that St. Petersburg holds."
+	);
+
+	// Full SDT overlay combines prose pronunciation fixes + inline formulas + (2.1) unmasking + skips bibliography
+	const structure = {
+		content: [
+			{
+				type: "math",
+				flowClass: "body",
+				anchor: { pageRects: [[0, 150, 720, 400, 745]] },
+				content: [makeTextNode("x = 0 (2.1)", null, 0, 150, 725)],
+			},
+			{
+				// Pure prose paragraph (no formulas)
+				type: "paragraph",
+				flowClass: "body",
+				content: [
+					makeTextNode("From Eq. (", null, 0, 72, 660),
+					makeTextNode("2.1", null, 0, 128, 660, { refs: [[0]] }),
+					makeTextNode("), the Lie group acts w.r.t. Lebesgue measure a.e.", null, 0, 148, 660),
+				],
+			},
+			{
+				// Mixed formula + prose pronunciation
+				type: "paragraph",
+				flowClass: "body",
+				content: [
+					makeTextNode("A ", null, 0, 72, 620),
+					makeTextNode("θ", { italic: true }, 0, 84, 620),
+					makeTextNode("-differentiable Cauchy map on a Lie algebra.", null, 0, 92, 620),
+				],
+			},
+			{
+				type: "heading",
+				flowClass: "body",
+				content: [makeTextNode("References", null, 1, 72, 720)],
+			},
+			{
+				// Bibliography entries must NOT be rewritten
+				type: "paragraph",
+				flowClass: "body",
+				reference: true,
+				content: [makeTextNode("[1] S. Lie, Cauchy and Euler on Lie groups.", null, 1, 72, 690)],
+			},
+		],
+	};
+
+	const orig1 = structure.content[1].content;
+	const orig2 = structure.content[2].content;
+	const origBib = structure.content[4].content;
+
+	const found = formulas.extractFormulasFromSDT(structure);
+	const thetaF = found.find((f) => f.kind === "inline" && f.rawText === "θ");
+	assert.ok(thetaF);
+
+	const applied = await formulas.applyDescriptionsToSDTAsync(
+		structure,
+		found,
+		{ [thetaF.key]: "theta" },
+		{ findProseFixes: lexicon.findProsePronunciationFixes }
+	);
+	assert.ok(applied.proseFixed >= 6, `Expected >= 6 prose fixes, got ${applied.proseFixed}`);
+	assert.equal(applied.unmaskedRefs, 1);
+	assert.equal(
+		formulas.getBlockFullText(structure.content[1]),
+		"From Equation (2.1), the Lee group acts with respect to Lebeg measure almost everywhere."
+	);
+	assert.equal(
+		formulas.getBlockFullText(structure.content[2]),
+		"A theta-differentiable Coshee map on a Lee algebra."
+	);
+	// Every remaining textMap node preserves exact non-whitespace glyph counts
+	for (const block of [structure.content[1], structure.content[2]]) {
+		for (const node of block.content) {
+			if (node.anchor?.textMap) {
+				const nonWs = node.text.replace(/\s+/g, "").length;
+				const runCount = formulas.buildRunData(formulas.parseTextMap(node.anchor.textMap)).length;
+				assert.equal(runCount, nonWs, `textMap mismatch on "${node.text}"`);
+			}
+		}
+	}
+	// Bibliography untouched
+	assert.equal(structure.content[4].content, origBib);
+
+	// Clean restore puts back exact original arrays ("Lie", "Eq.", "Lebesgue", refs)
+	applied.restore();
+	assert.equal(structure.content[1].content, orig1);
+	assert.equal(structure.content[2].content, orig2);
+	assert.equal(formulas.getBlockFullText(structure.content[1]), "From Eq. (2.1), the Lie group acts w.r.t. Lebesgue measure a.e.");
+});
+
+test("supports independent Formula Style and Table Style presets without invalidating formula cache", () => {
+	const fNat = styles.resolveStylePrompt({ stylePreset: "natural" });
+	const tExplain = styles.resolveTableStylePrompt({ stylePreset: "natural", tableStylePreset: "explain" }, fNat);
+	const tLiteral = styles.resolveTableStylePrompt({ stylePreset: "natural", tableStylePreset: "literal" }, fNat);
+	const tMatch = styles.resolveTableStylePrompt({ stylePreset: "natural", tableStylePreset: "match" }, fNat);
+	const tDefault = styles.resolveTableStylePrompt({ stylePreset: "natural" }, fNat);
+	const tCustom = styles.resolveTableStylePrompt({
+		stylePreset: "natural",
+		tableStylePreset: "custom",
+		tableCustomPrompt: "Explain the economic intuition of every table.",
+	}, fNat);
+
+	// Changing table style leaves formula styleHash untouched, while giving tables their own bucket
+	assert.equal(fNat.styleHash, styles.resolveStylePrompt({ stylePreset: "natural", tableStylePreset: "explain" }).styleHash);
+	assert.ok(tExplain.styleHash.startsWith("tbl-explain-"));
+	assert.notEqual(tExplain.styleHash, fNat.styleHash);
+	assert.notEqual(tExplain.styleHash, tLiteral.styleHash);
+	assert.equal(tMatch.styleHash, fNat.styleHash, "match mode shares formula cache bucket for backward compatibility");
+	assert.equal(tDefault.styleHash, fNat.styleHash);
+	assert.ok(tCustom.styleHash.startsWith("tbl-custom-"));
+
+	// System prompt combines Natural formulas + Explain & Reflect tables
+	const sys = styles.buildSystemPrompt({ stylePreset: "natural", tableStylePreset: "explain" }, { hasTables: true });
+	assert.ok(sys.includes("Speak formulas naturally for TTS"));
+	assert.ok(sys.includes("Explain and reflect on the table"));
+	assert.ok(sys.includes("do NOT read cells line by line"));
+
+	// Custom table prompt appears in system prompt for table batches only
+	const customSysWithTbl = styles.buildSystemPrompt({
+		stylePreset: "natural",
+		tableStylePreset: "custom",
+		tableCustomPrompt: "Explain the economic intuition of every table.",
+	}, { hasTables: true });
+	const customSysNoTbl = styles.buildSystemPrompt({
+		stylePreset: "natural",
+		tableStylePreset: "custom",
+		tableCustomPrompt: "Explain the economic intuition of every table.",
+	}, { hasTables: false });
+	assert.ok(customSysWithTbl.includes("Explain the economic intuition of every table."));
+	assert.ok(!customSysNoTbl.includes("Explain the economic intuition of every table."));
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {

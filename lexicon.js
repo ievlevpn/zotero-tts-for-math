@@ -687,6 +687,106 @@ const LATEX_REPAIR_MAP = {
 	oplus: "direct sum", otimes: "tensor", perp: "perp",
 };
 
+// --- English Mathematical Prose Pronunciation Rules ------------------------
+// Applied temporarily to Read Aloud prose (and post-LLM formula output) when
+// the English lexicon is active; cleanly restored when Read Aloud stops so
+// visible Reading Mode text is never altered.
+
+const LIE_MATH_FOLLOW_RE = /\bLie\b(?=(?:['’]s\b|[-–](?:algebra|group|theoretic|type|bracket|derivative|Trotter)|(?:\s+(?:groups?|algebras?|brackets?|derivatives?|subalgebras?|subgroups?|rings?|ideals?|superalgebras?|bialgebras?|modules?|coalgebras?|functors?|algebroids?|groupoids?|correspondence|theory|theoretic|series|polynomials?|elements?|products?|transforms?|symmetr(?:y|ies)|actions?|representations?|triple|monoids?|operads?|fields?|point)\b)))/g;
+
+// Abbreviations ending in `.` preserve a trailing period when they end a
+// sentence (end of block or followed by a capitalized multi-letter word).
+function withSentencePeriodIfNeeded(base, text, matchEnd) {
+	const after = text.slice(matchEnd);
+	if (after.trim() === "" || /^\s+[A-Z][a-z]/.test(after)) {
+		return `${base}.`;
+	}
+	return base;
+}
+
+const PROSE_PRONUNCIATION_RULES = [
+	// Proper names notoriously mispronounced by English TTS
+	{ re: LIE_MATH_FOLLOW_RE, replace: () => "Lee" },
+	{ re: /\bSophus\s+Lie\b/g, replace: () => "Sophus Lee" },
+	{ re: /\bEulerian\b/g, replace: () => "Oilerian" },
+	{ re: /\bEuler\b/g, replace: () => "Oiler" },
+	{ re: /\bCauchy\b/g, replace: () => "Coshee" },
+	{ re: /\bLebesgue\b/g, replace: () => "Lebeg" },
+	{ re: /\bGalois\b/g, replace: () => "Galwah" },
+	{ re: /\bDirichlet\b/g, replace: () => "Dirishlay" },
+	{ re: /\bFr[eé]chet\b/g, replace: () => "Freshay" },
+	{ re: /\bPoincar[eé](?![\p{L}\p{N}])/gu, replace: () => "Pwan-ka-ray" },
+	{ re: /\bIt[ôō](?![\p{L}\p{N}])/gu, replace: () => "Eeto" },
+	{ re: /\bIto\b(?=(?:['’]s\b|\s+(?:integral|formula|calculus|lemma|process|isometry|diffusion|SDE|stochastic)\b))/g, replace: () => "Eeto" },
+	{ re: /\bchi-square(d)?\b/gi, replace: (m) => (m[1] ? "kai-squared" : "kai-square") },
+	{ re: /\barXiv\b/g, replace: () => "archive" },
+
+	// Standard mathematical abbreviations
+	{ re: /\biff\b/g, replace: () => "if and only if" },
+	{ re: /\b(W|w)\.r\.t\.(?![A-Za-z0-9])/g, replace: (m) => (m[1] === "W" ? "With respect to" : "with respect to") },
+	{ re: /\b(?:(W)\.l\.o\.g\.|w\.l\.o\.g\.|W\.L\.O\.G\.)(?![A-Za-z0-9])/g, replace: (m) => (m[1] === "W" ? "Without loss of generality" : "without loss of generality") },
+	{ re: /\bWLOG\b/g, replace: () => "without loss of generality" },
+	{ re: /\bs\.t\.(?![A-Za-z0-9])/g, replace: () => "such that" },
+	{ re: /\ba\.e\.(?![A-Za-z0-9])/g, replace: (_m, text, end) => withSentencePeriodIfNeeded("almost everywhere", text, end) },
+	{ re: /\ba\.s\.(?![A-Za-z0-9])/g, replace: (_m, text, end) => withSentencePeriodIfNeeded("almost surely", text, end) },
+	{ re: /\br\.h\.s\.(?![A-Za-z0-9])/g, replace: (_m, text, end) => withSentencePeriodIfNeeded("right-hand side", text, end) },
+	{ re: /\bl\.h\.s\.(?![A-Za-z0-9])/g, replace: (_m, text, end) => withSentencePeriodIfNeeded("left-hand side", text, end) },
+
+	// Reference abbreviations when followed by a number/label (`Eq. (2.1)`, `Thm. 3.2`)
+	{ re: /\bEqs\.(?=\s*\(?[\dA-Z])/g, replace: () => "Equations" },
+	{ re: /\bEq\.(?=\s*\(?[\dA-Z])/g, replace: () => "Equation" },
+	{ re: /\bThm\.(?=\s*[\dA-Z])/g, replace: () => "Theorem" },
+	{ re: /\bProp\.(?=\s*[\dA-Z])/g, replace: () => "Proposition" },
+	{ re: /\bLem\.(?=\s*[\dA-Z])/g, replace: () => "Lemma" },
+	{ re: /\bCor\.(?=\s*[\dA-Z])/g, replace: () => "Corollary" },
+	{ re: /\bDefn?\.(?=\s*[\dA-Z])/g, replace: () => "Definition" },
+	{ re: /\bRem\.(?=\s*[\dA-Z])/g, replace: () => "Remark" },
+	{ re: /\bSec\.(?=\s*[\dA-Z])/g, replace: () => "Section" },
+	{ re: /\bFig\.(?=\s*[\dA-Z])/g, replace: () => "Figure" },
+];
+
+// Return sorted, non-overlapping pronunciation replacements [{ start, end, spokenText }]
+// for a prose block string, or `[]` when no rules match.
+function findProsePronunciationFixes(text) {
+	if (typeof text !== "string" || text.length < 3) return [];
+	const matches = [];
+	for (const rule of PROSE_PRONUNCIATION_RULES) {
+		rule.re.lastIndex = 0;
+		let m;
+		while ((m = rule.re.exec(text)) !== null) {
+			const start = m.index;
+			const end = start + m[0].length;
+			const spokenText = rule.replace(m, text, end);
+			if (spokenText && spokenText !== m[0]) {
+				matches.push({ start, end, spokenText });
+			}
+			if (m[0].length === 0) rule.re.lastIndex++;
+		}
+	}
+	if (!matches.length) return [];
+	matches.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start));
+	const out = [];
+	let lastEnd = -1;
+	for (const m of matches) {
+		if (m.start < lastEnd) continue;
+		out.push(m);
+		lastEnd = m.end;
+	}
+	return out;
+}
+
+function applyProsePronunciationsToText(text) {
+	const fixes = findProsePronunciationFixes(text);
+	if (!fixes.length) return text;
+	let out = "";
+	let cursor = 0;
+	for (const f of fixes) {
+		out += text.slice(cursor, f.start) + f.spokenText;
+		cursor = f.end;
+	}
+	return out + text.slice(cursor);
+}
+
 // Deterministically clean leaked symbols/markup from an LLM response (e.g. `\alpha`,
 // `α`, `≤`, `=`, `$`, `Lie` -> `Lee`) and report any remaining issues or unknown symbols.
 function inspectAndRepairSpoken(spokenText, rawText = "", options = {}) {
@@ -698,7 +798,7 @@ function inspectAndRepairSpoken(spokenText, rawText = "", options = {}) {
 	let text = original.replace(/[`$]/g, "");
 
 	if (shouldUseEnglishLexicon(options)) {
-		text = text.replace(/\bLie\b(?=\s+(?:group|algebra|bracket|derivative|subalgebra|subgroup|ring|ideal|superalgebra))/g, "Lee");
+		text = applyProsePronunciationsToText(text);
 
 		// Repair common slipped LaTeX commands (`\mathbb{R}` -> `ar`, `\alpha` -> `alpha`, `\leq` -> `is at most`)
 		if (text.includes("\\")) {
@@ -742,8 +842,11 @@ if (typeof module !== "undefined" && module.exports) {
 		WHOLE_EXPRESSIONS,
 		RELATION_SPOKEN,
 		SYMBOL_REPAIR_MAP,
+		PROSE_PRONUNCIATION_RULES,
 		shouldUseEnglishLexicon,
 		trySpeakSimpleFormula,
+		findProsePronunciationFixes,
+		applyProsePronunciationsToText,
 		detectSpokenLeaks,
 		inspectAndRepairSpoken,
 		applyPauseAfter,

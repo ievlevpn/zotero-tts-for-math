@@ -53,20 +53,29 @@
 	</groupbox>
 
 	<groupbox>
-		<html:h2>Spoken Formula Style</html:h2>
+		<html:h2>Spoken Style (Formulas &amp; Tables)</html:h2>
 		<html:div class="tfm-grid">
-			<html:label for="tfm-style-preset">Style preset</html:label>
+			<html:label for="tfm-style-preset">Formula style</html:label>
 			<menulist id="tfm-style-preset" native="true"><menupopup/></menulist>
 
-			<html:label for="tfm-custom-prompt">Style instructions</html:label>
-			<html:textarea id="tfm-custom-prompt" rows="5"></html:textarea>
-
-			<html:label for="tfm-extra-instructions">Extra instructions</html:label>
-			<html:input id="tfm-extra-instructions" type="text" placeholder="Optional: e.g. 'Speak in Russian' or 'Say norm of x instead of double bar x'"/>
+			<html:label for="tfm-custom-prompt">Formula instructions</html:label>
+			<html:textarea id="tfm-custom-prompt" rows="4"></html:textarea>
 		</html:div>
 		<html:p id="tfm-style-summary" class="tfm-hint"></html:p>
+
+		<html:div class="tfm-grid" style="margin-top: 10px;">
+			<html:label for="tfm-table-style-preset">Table style</html:label>
+			<menulist id="tfm-table-style-preset" native="true"><menupopup/></menulist>
+
+			<html:label for="tfm-table-custom-prompt">Table instructions</html:label>
+			<html:textarea id="tfm-table-custom-prompt" rows="3"></html:textarea>
+
+			<html:label for="tfm-extra-instructions">Extra instructions</html:label>
+			<html:input id="tfm-extra-instructions" type="text" placeholder="Applies to both: e.g. 'Speak in Russian' or 'Say norm of x instead of double bar x'"/>
+		</html:div>
+		<html:p id="tfm-table-style-summary" class="tfm-hint"></html:p>
 		<html:div class="tfm-actions">
-			<html:button id="tfm-style-reset" type="button">Reset style to defaults</html:button>
+			<html:button id="tfm-style-reset" type="button">Reset styles to defaults</html:button>
 		</html:div>
 	</groupbox>
 

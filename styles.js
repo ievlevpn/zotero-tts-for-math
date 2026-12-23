@@ -86,12 +86,93 @@ function resolveStylePrompt(config = {}) {
 }
 
 const TABLE_STYLE_RULES = {
+	explain: "For purple table crops (T): do NOT read cells line by line and do NOT repeat any Caption given in context verbatim. Explain and reflect on the table like a researcher presenting it in a talk (3–5 clear spoken sentences): briefly state what the table compares, describe the main patterns, standout/best values, and notable contrasts or trade-offs, and finish with a concise 1-sentence reflection on what the results imply. Verbalize all math symbols, signs, and units.",
+	summary: "For purple table crops (T): if a Caption is given in context, do NOT repeat it verbatim. Give a concise 2–3 sentence spoken overview describing the table's structure, standout/best results, and main trend without reciting every cell. Verbalize all math symbols and units.",
 	natural: "For purple table crops (T): do NOT recite disconnected column headers or dump a raw wall of numbers. If a Caption is given in context, Read Aloud already spoke it — do NOT repeat the caption verbatim; begin directly with what the rows/columns compare, then read key rows naturally pairing each value with its row and column header (or for >5 rows/many columns, summarize structure, standout/best values, and main trends in 2–5 clear spoken sentences). Verbalize all math symbols/units.",
 	literal: "For purple table crops (T): if a Caption is given in context, do NOT repeat it verbatim. Read the table systematically row by row, stating the row label and repeating the column header before each cell value in plain spoken words (verbalizing all math symbols, signs, and units).",
 	intuitive: "For purple table crops (T): if a Caption is given in context, do NOT repeat it verbatim. Give a concise 2–3 sentence spoken takeaway describing the standout/best results and main pattern without reciting every cell.",
 	brief: "For purple table crops (T): without repeating the caption, summarize the table's main takeaway in one short spoken sentence (under 25 words).",
-	custom: "For purple table crops (T): without repeating any Caption in context, narrate the table clearly for TTS by pairing values with their row and column headers (or summarizing key trends if large) in plain spoken words.",
+	custom: "For purple table crops (T): without repeating any Caption in context, narrate or explain the table clearly for TTS in plain spoken words (verbalizing all math symbols, signs, and units).",
 };
+
+const TABLE_STYLE_PRESETS = {
+	explain: {
+		id: "explain",
+		label: "Explain & Reflect",
+		summary: "Explains what the table compares, highlights patterns and contrasts, and reflects on what the numbers imply.",
+		instructions: TABLE_STYLE_RULES.explain,
+	},
+	summary: {
+		id: "summary",
+		label: "Key Takeaways",
+		summary: "Concise 2–3 sentence overview of standout values and trends without reading every row.",
+		instructions: TABLE_STYLE_RULES.summary,
+	},
+	natural: {
+		id: "natural",
+		label: "Natural Narration",
+		summary: "Pairs key values naturally with row/column headers (or summarizes large tables).",
+		instructions: TABLE_STYLE_RULES.natural,
+	},
+	literal: {
+		id: "literal",
+		label: "Literal / Row-by-Row",
+		summary: "Reads every row systematically with explicit row and column labels.",
+		instructions: TABLE_STYLE_RULES.literal,
+	},
+	brief: {
+		id: "brief",
+		label: "Brief / Skim",
+		summary: "One short spoken sentence capturing the table's main takeaway.",
+		instructions: TABLE_STYLE_RULES.brief,
+	},
+	match: {
+		id: "match",
+		label: "Match Formula Style",
+		summary: "Follows the active Formula Style preset automatically.",
+		instructions: "",
+	},
+	custom: {
+		id: "custom",
+		label: "Custom Table Prompt",
+		summary: "Use your own custom instructions specifically for tables.",
+		instructions: TABLE_STYLE_RULES.custom,
+	},
+};
+
+const TABLE_STYLE_ORDER = ["explain", "summary", "natural", "literal", "brief", "match", "custom"];
+
+function resolveTableStylePrompt(config = {}, resolvedFormulaStyle = null) {
+	const formula = resolvedFormulaStyle || resolveStylePrompt(config);
+	const rawId = config.tableStylePreset;
+	const presetId = TABLE_STYLE_PRESETS[rawId] ? rawId : "match";
+	const extra = typeof config.extraInstructions === "string" ? config.extraInstructions.trim() : "";
+
+	if (presetId === "match") {
+		const matchedPrompt = TABLE_STYLE_RULES[formula.presetId] || TABLE_STYLE_RULES.natural;
+		return {
+			presetId: "match",
+			effectivePresetId: formula.presetId,
+			label: `Match (${formula.label})`,
+			prompt: matchedPrompt,
+			// Shares the formula cache bucket for backward compatibility with existing caches
+			styleHash: formula.styleHash,
+		};
+	}
+
+	const preset = TABLE_STYLE_PRESETS[presetId];
+	const base = presetId === "custom" && typeof config.tableCustomPrompt === "string" && config.tableCustomPrompt.trim()
+		? config.tableCustomPrompt.trim()
+		: preset.instructions;
+	const full = extra ? `${base}\n\nAdditional user preferences:\n${extra}` : base;
+	return {
+		presetId,
+		effectivePresetId: presetId,
+		label: preset.label,
+		prompt: base,
+		styleHash: `tbl-${presetId}-${fnv1aHex(full)}`,
+	};
+}
 
 function buildSystemPrompt(styleConfig, options = {}) {
 	const resolved = resolveStylePrompt(styleConfig);
@@ -105,7 +186,8 @@ function buildSystemPrompt(styleConfig, options = {}) {
 		resolved.prompt,
 	];
 	if (hasTables) {
-		parts.push("", TABLE_STYLE_RULES[resolved.presetId] || TABLE_STYLE_RULES.natural);
+		const resolvedTable = resolveTableStylePrompt(styleConfig, resolved);
+		parts.push("", resolvedTable.prompt);
 	}
 	parts.push(
 		"",
@@ -228,8 +310,11 @@ if (typeof module !== "undefined" && module.exports) {
 	module.exports = {
 		STYLE_PRESETS,
 		STYLE_ORDER,
+		TABLE_STYLE_PRESETS,
+		TABLE_STYLE_ORDER,
 		fnv1aHex,
 		resolveStylePrompt,
+		resolveTableStylePrompt,
 		buildSystemPrompt,
 		buildBatchNotationGlossary,
 		buildBatchUserPrompt,

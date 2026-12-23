@@ -531,6 +531,18 @@ function detectInlineFormulasInBlock(block, blockRef, options = {}) {
 		const ch0 = flat.chars[i];
 		const isSubSup = !!(ch0.style.sub || ch0.style.sup);
 
+		// Group ASCII ellipsis (`...` or `. . .`) into a single bridge token so
+		// tuple/sequence spans like `g = (g^1, ..., g^k)` or `i = 1, ..., k` stay whole.
+		if (ch0.c === ".") {
+			const ellMatch = text.slice(i).match(/^\.(?:[ \t\u00a0]{0,2}\.){2,}/);
+			if (ellMatch) {
+				const j = i + ellMatch[0].length;
+				tokens.push({ start: i, end: j, text: ellMatch[0], role: "bridge", hardForTts: false, isEllipsis: true });
+				i = j;
+				continue;
+			}
+		}
+
 		// Group consecutive characters of compatible category
 		let j = i + 1;
 		const cat0 = charCategory(ch0.c);
@@ -646,7 +658,10 @@ function detectInlineFormulasInBlock(block, blockRef, options = {}) {
 			const cur = tokens[startIdx];
 			const gap = cur.start - prev.end;
 			if (gap > 2) break;
-			if (prev.role === "strong" || prev.role === "weak") {
+			if (prev.role === "strong") {
+				startIdx--;
+			} else if (prev.role === "weak") {
+				if (isProseArticleA(prev, cur)) break;
 				startIdx--;
 			} else if (prev.isOpenDelim && gap <= 1) {
 				startIdx--;
@@ -668,17 +683,37 @@ function detectInlineFormulasInBlock(block, blockRef, options = {}) {
 				scan++;
 				continue;
 			}
-			// Bridge across up to 2 delimiter/punctuation tokens if a math token follows
+			// Bridge across up to 2 delimiter/punctuation tokens (or up to 3 when
+			// bridging an ellipsis like `, ..., (`) if a math token follows.
 			if (cur.role === "bridge" || cur.isOpenDelim || cur.isCloseDelim) {
 				let look = scan + 1;
-				while (look < tokens.length && look <= scan + 2 && (tokens[look].role === "bridge" || tokens[look].isOpenDelim || tokens[look].isCloseDelim)) {
+				let sawEllipsis = !!cur.isEllipsis;
+				while (look < tokens.length && tokens[look].start - tokens[look - 1].end <= 3) {
+					const tk = tokens[look];
+					const isBridger = tk.role === "bridge" || tk.isOpenDelim || tk.isCloseDelim;
+					if (!isBridger) break;
+					if (tk.isEllipsis) sawEllipsis = true;
+					const maxBridge = sawEllipsis ? 3 : 2;
+					if (look > scan + maxBridge) break;
 					look++;
 				}
-				if (look < tokens.length && tokens[look].start - tokens[look - 1].end <= 3 &&
-					(tokens[look].role === "strong" || (tokens[look].role === "weak" && !tokens[look].isProseish))) {
-					endIdx = look;
-					scan = look + 1;
-					continue;
+				if (look < tokens.length && tokens[look].start - tokens[look - 1].end <= 3) {
+					const target = tokens[look];
+					const nextAfterTarget = tokens[look + 1];
+					const targetAnchoredToStrong = target.role === "weak"
+						&& nextAfterTarget?.role === "strong"
+						&& nextAfterTarget.start - target.end <= 1;
+					const targetOk = target.role === "strong"
+						|| (target.role === "weak" && (
+							!target.isProseish
+							|| targetAnchoredToStrong
+							|| (sawEllipsis && (target.isSingleVar || target.isNumber))
+						));
+					if (targetOk) {
+						endIdx = look;
+						scan = look + 1;
+						continue;
+					}
 				}
 				// Include matching closing delimiter if an opener is already inside [startIdx, endIdx]
 				if (cur.isCloseDelim && hasUnmatchedOpener(tokens, startIdx, endIdx, cur.text)) {
@@ -885,11 +920,24 @@ function classifyToken(tokText, start, end, flat, mostlyItalic, anyRef) {
 	return { role: "prose", hardForTts: false };
 }
 
+const MATH_OP_OR_REL_RE = /^[=<>≤≥⩽⩾≈≠≡∈∉⊂⊆→↦⇒⇔+\-−–×·⋅±∓∘∪∩⊕⊗/|]$/;
+
+// Sentence-initial upright English article `A` before a space + non-operator symbol
+// (`A C*-algebra`, `A θ-differentiable`) should not be swallowed into the formula,
+// while `A = B`, `A ∈ X`, `A_n`, `A^2`, `A(x)`, and italic `A` still attach cleanly.
+function isProseArticleA(tok, nextTok) {
+	if (!tok || !nextTok) return false;
+	return tok.text === "A"
+		&& !!tok.isProseish
+		&& nextTok.start > tok.end
+		&& !MATH_OP_OR_REL_RE.test(nextTok.text);
+}
+
 function looksAnchoredToMath(tokens, k) {
 	const t = tokens[k];
 	const next = tokens[k + 1];
 	const prev = tokens[k - 1];
-	if (next && next.role === "strong" && next.start - t.end <= 2) return true;
+	if (next && next.role === "strong" && next.start - t.end <= 2 && !isProseArticleA(t, next)) return true;
 	if (prev && prev.role === "strong" && t.start - prev.end <= 2) return true;
 	return false;
 }
@@ -1460,11 +1508,31 @@ function groupFormulaDescriptionsByBlock(formulas, descriptionsByKey) {
 	return byBlock;
 }
 
-function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts, bibStartIndex, touchedBlocks, unmaskInternalRefs = true) {
+function collectNonOverlappingProseReplacements(block, flat, existingRanges, findProseFixes) {
+	if (typeof findProseFixes !== "function") return [];
+	const fixes = findProseFixes(flat.text);
+	if (!fixes || !fixes.length) return [];
+	const out = [];
+	for (const pf of fixes) {
+		if (existingRanges.some((r) => pf.start < r.end && pf.end > r.start)) continue;
+		const pageRects = extractSpanPageRects(flat, pf.start, pf.end);
+		out.push({
+			start: pf.start,
+			end: pf.end,
+			spokenText: pf.spokenText,
+			pageRects: pageRects.length ? pageRects : collectBlockPageRects(block),
+		});
+	}
+	return out;
+}
+
+function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts, bibStartIndex, touchedBlocks, overlayOpts = {}) {
 	const ref = entries[0].formula.blockRef;
 	const block = getBlockByRef(structure, ref);
 	if (!block || !Array.isArray(block.content)) return;
 
+	const unmaskInternalRefs = overlayOpts.unmaskInternalRefs !== false;
+	const findProseFixes = overlayOpts.findProseFixes || null;
 	const originalContent = block.content;
 	const wholeBlockEntry = entries.find((e) => e.formula.kind === "display" || e.formula.kind === "table");
 
@@ -1486,8 +1554,17 @@ function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, co
 			spokenText: e.spokenText,
 			pageRects: e.formula.pageRects,
 		}));
+		let allReplacements = replacements;
+		if (typeof findProseFixes === "function" && !(bibStartIndex >= 0 && ref[0] >= bibStartIndex)) {
+			const flat = flattenBlock(block);
+			const proseReps = collectNonOverlappingProseReplacements(block, flat, replacements, findProseFixes);
+			if (proseReps.length) {
+				allReplacements = [...replacements, ...proseReps];
+				counts.proseFixed += proseReps.length;
+			}
+		}
 		const unmaskSet = unmaskInternalRefs ? findUnmaskableRefNodeIndices(block, structure, bibStartIndex) : null;
-		const newContent = buildInlineReplacedNodes(block, replacements, unmaskSet);
+		const newContent = buildInlineReplacedNodes(block, allReplacements, unmaskSet);
 		savedBlocks.push({ block, originalContent });
 		block.content = clone(newContent);
 		touchedBlocks.add(block);
@@ -1496,19 +1573,43 @@ function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, co
 	}
 }
 
-function unmaskInternalRefsInBlock(block, ref, structure, bibStartIndex, clone, savedBlocks, counts, touchedBlocks) {
+function applyProseOverlayToBlock(block, ref, parentType, structure, bibStartIndex, clone, savedBlocks, counts, touchedBlocks, overlayOpts = {}) {
 	if (!block || touchedBlocks.has(block)) return;
-	if (block.type === "math" || block.type === "table" || block.type === "note") return;
+	if (block.type === "math" || block.type === "table" || block.type === "note" || block.type === "preformatted" || block.type === "image") return;
+	if (!block.type && parentType === "table") return;
 	if (bibStartIndex >= 0 && Array.isArray(ref) && ref[0] >= bibStartIndex) return;
-	const unmaskSet = findUnmaskableRefNodeIndices(block, structure, bibStartIndex);
-	if (!unmaskSet) return;
+
+	const unmaskSet = overlayOpts.unmaskInternalRefs !== false
+		? findUnmaskableRefNodeIndices(block, structure, bibStartIndex)
+		: null;
+	const findProseFixes = overlayOpts.findProseFixes || null;
+	const rawProseFixes = typeof findProseFixes === "function" ? findProseFixes(getBlockFullText(block)) : null;
+	const hasProseFixes = !!(rawProseFixes && rawProseFixes.length);
+
+	if (!unmaskSet && !hasProseFixes) return;
 
 	const originalContent = block.content;
-	const newContent = block.content.map((node, ni) => cloneNodeForOverlay(node, unmaskSet.has(ni)));
+	let newContent;
+	if (hasProseFixes) {
+		const flat = flattenBlock(block);
+		const proseReps = rawProseFixes.map((pf) => {
+			const pageRects = extractSpanPageRects(flat, pf.start, pf.end);
+			return {
+				start: pf.start,
+				end: pf.end,
+				spokenText: pf.spokenText,
+				pageRects: pageRects.length ? pageRects : collectBlockPageRects(block),
+			};
+		});
+		newContent = buildInlineReplacedNodes(block, proseReps, unmaskSet);
+		counts.proseFixed += proseReps.length;
+	} else {
+		newContent = block.content.map((node, ni) => cloneNodeForOverlay(node, unmaskSet.has(ni)));
+	}
 	savedBlocks.push({ block, originalContent });
 	block.content = clone(newContent);
 	touchedBlocks.add(block);
-	counts.unmaskedRefs += unmaskSet.size;
+	if (unmaskSet) counts.unmaskedRefs += unmaskSet.size;
 }
 
 function makeOverlayResult(savedBlocks, counts) {
@@ -1529,6 +1630,7 @@ function makeOverlayResult(savedBlocks, counts) {
 		inlineApplied: counts.inlineApplied,
 		tableApplied: counts.tableApplied,
 		unmaskedRefs: counts.unmaskedRefs,
+		proseFixed: counts.proseFixed,
 		totalApplied: counts.displayApplied + counts.inlineApplied + counts.tableApplied,
 		restore,
 	};
@@ -1541,19 +1643,21 @@ function makeOverlayResult(savedBlocks, counts) {
 function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options = {}) {
 	const clone = options.clone || ((v) => v);
 	const savedBlocks = [];
-	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0 };
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0, proseFixed: 0 };
 	const touchedBlocks = new Set();
 	const unmaskInternalRefs = options.unmaskInternalRefs !== false;
-	const bibStartIndex = unmaskInternalRefs ? findBibliographyStartIndex(structure) : -1;
+	const findProseFixes = typeof options.findProseFixes === "function" ? options.findProseFixes : null;
+	const overlayOpts = { unmaskInternalRefs, findProseFixes };
+	const bibStartIndex = (unmaskInternalRefs || findProseFixes) ? findBibliographyStartIndex(structure) : -1;
 	const byBlock = groupFormulaDescriptionsByBlock(formulas || [], descriptionsByKey || {});
 
 	for (const entries of byBlock.values()) {
-		applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts, bibStartIndex, touchedBlocks, unmaskInternalRefs);
+		applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts, bibStartIndex, touchedBlocks, overlayOpts);
 	}
 
-	if (unmaskInternalRefs && structure && Array.isArray(structure.content)) {
-		walkLeafBlocks(structure.content, (block, ref) => {
-			unmaskInternalRefsInBlock(block, ref, structure, bibStartIndex, clone, savedBlocks, counts, touchedBlocks);
+	if ((unmaskInternalRefs || findProseFixes) && structure && Array.isArray(structure.content)) {
+		walkLeafBlocks(structure.content, (block, ref, parentType) => {
+			applyProseOverlayToBlock(block, ref, parentType, structure, bibStartIndex, clone, savedBlocks, counts, touchedBlocks, overlayOpts);
 		});
 	}
 
@@ -1566,35 +1670,39 @@ async function applyDescriptionsToSDTAsync(structure, formulas, descriptionsByKe
 	const clone = options.clone || ((v) => v);
 	const yieldEvery = Math.max(16, Number(options.yieldEvery) || 120);
 	const savedBlocks = [];
-	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0 };
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0, unmaskedRefs: 0, proseFixed: 0 };
 	const touchedBlocks = new Set();
 	const unmaskInternalRefs = options.unmaskInternalRefs !== false;
-	const bibStartIndex = unmaskInternalRefs ? findBibliographyStartIndex(structure) : -1;
+	const findProseFixes = typeof options.findProseFixes === "function" ? options.findProseFixes : null;
+	const overlayOpts = { unmaskInternalRefs, findProseFixes };
+	const bibStartIndex = (unmaskInternalRefs || findProseFixes) ? findBibliographyStartIndex(structure) : -1;
 	const byBlock = groupFormulaDescriptionsByBlock(formulas || [], descriptionsByKey || {});
 	const allEntries = [...byBlock.values()];
 
 	for (let i = 0; i < allEntries.length; i++) {
-		applyBlockDescriptionEntries(structure, allEntries[i], clone, savedBlocks, counts, bibStartIndex, touchedBlocks, unmaskInternalRefs);
+		applyBlockDescriptionEntries(structure, allEntries[i], clone, savedBlocks, counts, bibStartIndex, touchedBlocks, overlayOpts);
 		if ((i + 1) % yieldEvery === 0 && i + 1 < allEntries.length) {
 			await yieldMacrotask();
 		}
 	}
 
-	if (unmaskInternalRefs && structure && Array.isArray(structure.content)) {
+	if ((unmaskInternalRefs || findProseFixes) && structure && Array.isArray(structure.content)) {
 		const leafBlocks = [];
-		walkLeafBlocks(structure.content, (block, ref) => {
-			leafBlocks.push({ block, ref });
+		walkLeafBlocks(structure.content, (block, ref, parentType) => {
+			leafBlocks.push({ block, ref, parentType });
 		});
 		for (let i = 0; i < leafBlocks.length; i++) {
-			unmaskInternalRefsInBlock(
+			applyProseOverlayToBlock(
 				leafBlocks[i].block,
 				leafBlocks[i].ref,
+				leafBlocks[i].parentType,
 				structure,
 				bibStartIndex,
 				clone,
 				savedBlocks,
 				counts,
-				touchedBlocks
+				touchedBlocks,
+				overlayOpts
 			);
 			if ((i + 1) % yieldEvery === 0 && i + 1 < leafBlocks.length) {
 				await yieldMacrotask();

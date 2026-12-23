@@ -40,6 +40,8 @@ const PREF_DEFAULTS = {
 	fetchedModelsJson: "{}",
 	stylePreset: "natural",
 	customPrompt: "",
+	tableStylePreset: "explain",
+	tableCustomPrompt: "",
 	extraInstructions: "",
 	includeDisplay: true,
 	includeInline: true,
@@ -213,6 +215,8 @@ function getConfig() {
 		codexHome,
 		stylePreset: String(getPref("stylePreset") || PREF_DEFAULTS.stylePreset),
 		customPrompt: String(getPref("customPrompt") || ""),
+		tableStylePreset: String(getPref("tableStylePreset") || PREF_DEFAULTS.tableStylePreset),
+		tableCustomPrompt: String(getPref("tableCustomPrompt") || ""),
 		extraInstructions: String(getPref("extraInstructions") || ""),
 		includeDisplay: getPref("includeDisplay") !== false,
 		includeInline: getPref("includeInline") !== false,
@@ -626,6 +630,84 @@ async function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
 	return pageFilter ? all.filter((f) => pageFilter.has(f.pageIndex)) : all;
 }
 
+function resolveStylesForConfig(cfg) {
+	const formulaStyle = mods.resolveStylePrompt(cfg);
+	const tableStyle = mods.resolveTableStylePrompt(cfg, formulaStyle);
+	return { formulaStyle, tableStyle };
+}
+
+async function loadCachedEntriesForItems(docKey, formulas, stylesInfo) {
+	const { formulaStyle, tableStyle } = stylesInfo;
+	const formulaMap = await cacheStore.getStyleEntries(docKey, formulaStyle.styleHash);
+	if (tableStyle.styleHash === formulaStyle.styleHash || !formulas.some((f) => f.kind === "table")) {
+		return formulaMap;
+	}
+	const tableMap = await cacheStore.getStyleEntries(docKey, tableStyle.styleHash);
+	const merged = {};
+	for (const f of formulas) {
+		const src = f.kind === "table" ? tableMap : formulaMap;
+		if (Object.prototype.hasOwnProperty.call(src, f.key)) {
+			merged[f.key] = src[f.key];
+		}
+	}
+	return merged;
+}
+
+async function loadCachedRecordsForItems(docKey, formulas, stylesInfo) {
+	const { formulaStyle, tableStyle } = stylesInfo;
+	const formulaRecs = await cacheStore.getStyleFormulaRecords(docKey, formulaStyle.styleHash);
+	if (tableStyle.styleHash === formulaStyle.styleHash || !formulas.some((f) => f.kind === "table")) {
+		return formulaRecs;
+	}
+	const tableRecs = await cacheStore.getStyleFormulaRecords(docKey, tableStyle.styleHash);
+	const merged = {};
+	for (const f of formulas) {
+		const src = f.kind === "table" ? tableRecs : formulaRecs;
+		if (Object.prototype.hasOwnProperty.call(src, f.key)) {
+			merged[f.key] = src[f.key];
+		}
+	}
+	return merged;
+}
+
+async function loadCombinedStyleUsage(docKey, stylesInfo) {
+	const { formulaStyle, tableStyle } = stylesInfo;
+	const formulaUsage = await cacheStore.getStyleUsage(docKey, formulaStyle.styleHash);
+	if (tableStyle.styleHash === formulaStyle.styleHash) return formulaUsage;
+	const tableUsage = await cacheStore.getStyleUsage(docKey, tableStyle.styleHash);
+	const combined = mods.createEmptyUsageTotals();
+	if (formulaUsage) mods.addUsageTotals(combined, formulaUsage);
+	if (tableUsage) mods.addUsageTotals(combined, tableUsage);
+	return combined;
+}
+
+async function putItemsToStyleCaches(docKey, items, stylesInfo, meta = {}) {
+	const { formulaStyle, tableStyle } = stylesInfo;
+	if (tableStyle.styleHash === formulaStyle.styleHash) {
+		await cacheStore.putFormulas(docKey, formulaStyle.styleHash, items, {
+			...meta,
+			styleLabel: formulaStyle.label,
+		});
+		return;
+	}
+	const formulaItems = items.filter((it) => it.kind !== "table");
+	const tableItems = items.filter((it) => it.kind === "table");
+	// Attach usage to only one bucket per API call so token totals are never double-counted.
+	if (formulaItems.length) {
+		await cacheStore.putFormulas(docKey, formulaStyle.styleHash, formulaItems, {
+			...meta,
+			styleLabel: formulaStyle.label,
+		});
+	}
+	if (tableItems.length) {
+		await cacheStore.putFormulas(docKey, tableStyle.styleHash, tableItems, {
+			...meta,
+			usage: formulaItems.length ? undefined : meta.usage,
+			styleLabel: tableStyle.label,
+		});
+	}
+}
+
 async function applyOverlayForReader(reader, internal, sdt) {
 	restoreOverlay(internal);
 	const cfg = getConfig();
@@ -636,20 +718,22 @@ async function applyOverlayForReader(reader, internal, sdt) {
 
 	const formulas = await getCachedFormulasForSDT(internal, sdt, cfg);
 	const docKey = await getDocKey(reader);
-	const style = mods.resolveStylePrompt(cfg);
+	const stylesInfo = resolveStylesForConfig(cfg);
 	const descriptions = formulas.length
-		? await cacheStore.getStyleEntries(docKey, style.styleHash)
+		? await loadCachedEntriesForItems(docKey, formulas, stylesInfo)
 		: {};
 
 	// Guard against concurrent overlay races across awaits
 	restoreOverlay(internal);
+	const findProseFixes = mods.shouldUseEnglishLexicon(cfg) ? mods.findProsePronunciationFixes : null;
 	const result = await mods.applyDescriptionsToSDTAsync(structure, formulas, descriptions, {
 		clone: (val) => cloneIntoReader(val, reader),
+		findProseFixes,
 	});
-	if (result.totalApplied > 0 || result.unmaskedRefs > 0) {
+	if (result.totalApplied > 0 || result.unmaskedRefs > 0 || result.proseFixed > 0) {
 		activeOverlays.set(internal, {
 			restore: result.restore,
-			styleHash: style.styleHash,
+			styleHash: `${stylesInfo.formulaStyle.styleHash}|${stylesInfo.tableStyle.styleHash}`,
 		});
 		try {
 			waive(sdt.mapper)?.clearCache?.();
@@ -793,13 +877,14 @@ async function enhanceReaderFormulas(reader, options = {}) {
 
 	const hadOverlay = activeOverlays.has(internal);
 	const docKey = await getDocKey(reader);
-	const style = mods.resolveStylePrompt(cfg);
+	const stylesInfo = resolveStylesForConfig(cfg);
+	const style = stylesInfo.formulaStyle;
 	const discovered = await getCachedFormulasForSDT(internal, sdt, cfg, pageFilter);
 	const allFormulas = formulaKeys ? discovered.filter((f) => formulaKeys.has(f.key)) : discovered;
 	if (hadOverlay && !activeOverlays.has(internal)) {
 		try { await applyOverlayForReader(reader, internal, sdt); } catch {}
 	}
-	const existing = force ? {} : await cacheStore.getStyleEntries(docKey, style.styleHash);
+	const existing = force ? {} : await loadCachedEntriesForItems(docKey, allFormulas, stylesInfo);
 
 	const pendingAll = allFormulas.filter((f) => !Object.prototype.hasOwnProperty.call(existing, f.key));
 	if (!pendingAll.length) {
@@ -1120,8 +1205,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 					}
 
 					if (toStore.length) {
-						await cacheStore.putFormulas(docKey, style.styleHash, toStore, {
-							styleLabel: style.label,
+						await putItemsToStyleCaches(docKey, toStore, stylesInfo, {
 							model: cfg.model,
 							usage: res.usage,
 						});
@@ -1132,14 +1216,20 @@ async function enhanceReaderFormulas(reader, options = {}) {
 							for (const entry of copies) updatedFormulas.push(entry.formula);
 						}
 					} else if (res.usage) {
-						await cacheStore.recordCallUsage(docKey, style.styleHash, res.usage, {
-							styleLabel: style.label,
+						const usageBucket = batchHasTables && call.manifestItems.every((m) => m.kind === "table")
+							? stylesInfo.tableStyle
+							: stylesInfo.formulaStyle;
+						await cacheStore.recordCallUsage(docKey, usageBucket.styleHash, res.usage, {
+							styleLabel: usageBucket.label,
 							model: cfg.model,
 						});
 					}
 					if (retryUsage) {
-						await cacheStore.recordCallUsage(docKey, style.styleHash, retryUsage, {
-							styleLabel: style.label,
+						const retryBucket = batchHasTables && call.manifestItems.every((m) => m.kind === "table")
+							? stylesInfo.tableStyle
+							: stylesInfo.formulaStyle;
+						await cacheStore.recordCallUsage(docKey, retryBucket.styleHash, retryUsage, {
+							styleLabel: retryBucket.label,
 							model: cfg.model,
 						});
 					}
@@ -1293,9 +1383,11 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 		try {
 			const sdt = waive(await internal._loadSDT());
 			const docKey = await getDocKey(reader);
-			const style = mods.resolveStylePrompt(cfg);
-			const existing = await cacheStore.getStyleEntries(docKey, style.styleHash);
+			const stylesInfo = resolveStylesForConfig(cfg);
 			const allFormulas = sdt?.structure ? await getCachedFormulasForSDT(internal, sdt, cfg) : null;
+			const existing = allFormulas
+				? await loadCachedEntriesForItems(docKey, allFormulas, stylesInfo)
+				: await cacheStore.getStyleEntries(docKey, stylesInfo.formulaStyle.styleHash);
 
 			const pageHasUncached = (p) => {
 				if (!allFormulas) return true;
@@ -1326,7 +1418,7 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 			untrackAbort = trackAbortController(reader, abortController);
 			const res = await enhanceReaderFormulas(reader, { pageFilter: pageSet, signal: abortController.signal });
 			if (res.enhanced > 0 && res.updatedFormulas?.length) {
-				const descriptions = await cacheStore.getStyleEntries(docKey, style.styleHash);
+				const descriptions = await loadCachedEntriesForItems(docKey, res.updatedFormulas, stylesInfo);
 				for (const p of pagesToQueue) {
 					const pf = res.updatedFormulas.filter((f) => f.pageIndex === p);
 					if (pf.length) hotUpdateUpcomingSegments(reader, internal, p, descriptions, pf);
@@ -1377,9 +1469,9 @@ function attachReadAloudHooks(reader) {
 							let untrackStartAbort = null;
 							try {
 								const docKey = await getDocKey(ownerReader);
-								const style = mods.resolveStylePrompt(cfg);
-								const existing = await cacheStore.getStyleEntries(docKey, style.styleHash);
+								const stylesInfo = resolveStylesForConfig(cfg);
 								const startFormulas = await getCachedFormulasForSDT(self, sdt, cfg, new Set([startPage]));
+								const existing = await loadCachedEntriesForItems(docKey, startFormulas, stylesInfo);
 								const startNeedsWork = startFormulas.some((f) => !Object.prototype.hasOwnProperty.call(existing, f.key));
 								if (startNeedsWork) {
 									const startupPages = new Set([startPage]);
@@ -1507,17 +1599,22 @@ async function updateToolbarBadge(reader) {
 	const ui = readerUI.get(reader);
 	if (!ui || isDead(ui.dot)) return;
 	try {
+		const cfg = getConfig();
 		const docKey = await getDocKey(reader);
-		const style = mods.resolveStylePrompt(getConfig());
-		const entries = await cacheStore.getStyleEntries(docKey, style.styleHash);
-		const count = Object.keys(entries).length;
+		const stylesInfo = resolveStylesForConfig(cfg);
+		const formulaEntries = await cacheStore.getStyleEntries(docKey, stylesInfo.formulaStyle.styleHash);
+		let count = Object.keys(formulaEntries).length;
+		if (stylesInfo.tableStyle.styleHash !== stylesInfo.formulaStyle.styleHash) {
+			const tableEntries = await cacheStore.getStyleEntries(docKey, stylesInfo.tableStyle.styleHash);
+			count += Object.keys(tableEntries).length;
+		}
 		ui.dot.dataset.cached = count > 0 ? "1" : "0";
 		if (!ui.busy) {
 			ui.dot.style.display = count > 0 ? "block" : "none";
-			ui.dot.style.background = getConfig().enabled ? "#16a34a" : "#9ca3af";
+			ui.dot.style.background = cfg.enabled ? "#16a34a" : "#9ca3af";
 		}
 		ui.btn.title = count > 0
-			? `TTS for Math (${count} cached formula descriptions)`
+			? `TTS for Math (${count} cached descriptions)`
 			: "TTS for Math — Enhance formulas for Read Aloud";
 	} catch {}
 }
@@ -1878,6 +1975,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 	modelBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		styleMenu.style.display = "none";
+		tableStyleMenu.style.display = "none";
 		regenMenu.style.display = "none";
 		if (modelMenu.style.display !== "block") {
 			renderModelMenu();
@@ -1903,7 +2001,19 @@ async function togglePopover(reader, doc, anchorBtn) {
 	]);
 	const styleMenu = h(doc, "div", { className: "tfm-menu" });
 
+	let selectedTableStyleId = getConfig().tableStylePreset;
+	const tableStyleBtnLabel = h(doc, "span", {
+		className: "tfm-select-label",
+		textContent: (mods.TABLE_STYLE_PRESETS[selectedTableStyleId] || mods.TABLE_STYLE_PRESETS.explain).label,
+	});
+	const tableStyleBtn = h(doc, "button", { type: "button", className: "tfm-select-btn" }, [
+		tableStyleBtnLabel,
+		h(doc, "span", { textContent: "▾", style: { opacity: "0.55", flexShrink: "0" } }),
+	]);
+	const tableStyleMenu = h(doc, "div", { className: "tfm-menu" });
+
 	let onStyleSelected = null;
+	let onTableStyleSelected = null;
 	const renderStyleMenuItems = () => {
 		styleMenu.replaceChildren();
 		for (const id of mods.STYLE_ORDER) {
@@ -1918,22 +2028,54 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}));
 		}
 	};
+	const renderTableStyleMenuItems = () => {
+		tableStyleMenu.replaceChildren();
+		for (const id of mods.TABLE_STYLE_ORDER) {
+			const isCur = id === selectedTableStyleId;
+			tableStyleMenu.append(makeMenuItem(mods.TABLE_STYLE_PRESETS[id].label, isCur, (ev) => {
+				ev.stopPropagation();
+				selectedTableStyleId = id;
+				tableStyleBtnLabel.textContent = mods.TABLE_STYLE_PRESETS[id].label;
+				tableStyleMenu.style.display = "none";
+				renderTableStyleMenuItems();
+				if (onTableStyleSelected) onTableStyleSelected(id);
+			}));
+		}
+	};
 	renderStyleMenuItems();
+	renderTableStyleMenuItems();
 	styleBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
+		tableStyleMenu.style.display = "none";
 		regenMenu.style.display = "none";
 		styleMenu.style.display = styleMenu.style.display === "block" ? "none" : "block";
 	});
+	tableStyleBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		modelMenu.style.display = "none";
+		styleMenu.style.display = "none";
+		regenMenu.style.display = "none";
+		tableStyleMenu.style.display = tableStyleMenu.style.display === "block" ? "none" : "block";
+	});
 	panel.addEventListener("click", () => {
 		styleMenu.style.display = "none";
+		tableStyleMenu.style.display = "none";
 		modelMenu.style.display = "none";
 		regenMenu.style.display = "none";
 	});
 	const styleWrap = h(doc, "div", { style: { position: "relative", minWidth: "0" } }, [styleBtn, styleMenu]);
 	const styleRow = h(doc, "div", { className: "tfm-field-grid", style: { marginTop: "7px" } }, [
-		h(doc, "span", { className: "tfm-field-label", textContent: "Style" }),
+		h(doc, "span", { className: "tfm-field-label", textContent: "Formulas" }),
 		styleWrap,
+	]);
+	const tableStyleWrap = h(doc, "div", { style: { position: "relative", minWidth: "0" } }, [tableStyleBtn, tableStyleMenu]);
+	const tableStyleRow = h(doc, "div", {
+		className: "tfm-field-grid",
+		style: { marginTop: "7px", display: getConfig().includeTables ? "" : "none" },
+	}, [
+		h(doc, "span", { className: "tfm-field-label", textContent: "Tables" }),
+		tableStyleWrap,
 	]);
 
 	const jitCb = h(doc, "input", { type: "checkbox", style: { margin: "0", accentColor: "#2563eb" } });
@@ -1943,7 +2085,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		style: { display: "flex", alignItems: "center", gap: "7px", marginTop: "9px", fontSize: "12px", cursor: "pointer" },
 	}, [jitCb, "Auto-enhance while listening"]);
 
-	const configSec = h(doc, "div", { className: "tfm-sec" }, [modelRow, customModelRow, styleRow, jitRow]);
+	const configSec = h(doc, "div", { className: "tfm-sec" }, [modelRow, customModelRow, styleRow, tableStyleRow, jitRow]);
 
 	// --- Section 3: Pre-cache Actions OR Active Progress Card ---
 	const precacheWrap = h(doc, "div");
@@ -1987,6 +2129,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
 		styleMenu.style.display = "none";
+		tableStyleMenu.style.display = "none";
 		regenMenu.style.display = regenMenu.style.display === "block" ? "none" : "block";
 	});
 	const regenWrap = h(doc, "div", { style: { position: "relative", display: "none" } }, [regenBtn, regenMenu]);
@@ -2155,9 +2298,14 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}
 
 			const docKey = await getDocKey(reader);
-			const style = mods.resolveStylePrompt(cfg);
-			const cachedRecords = await cacheStore.getStyleFormulaRecords(docKey, style.styleHash);
-			const docUsage = await cacheStore.getStyleUsage(docKey, style.styleHash);
+			const stylesInfo = resolveStylesForConfig(cfg);
+			const cachedRecords = await loadCachedRecordsForItems(docKey, allFormulas, stylesInfo);
+			const docUsage = await loadCombinedStyleUsage(docKey, stylesInfo);
+			tableStyleRow.style.display = cfg.includeTables ? "" : "none";
+			selectedStyleId = cfg.stylePreset;
+			styleBtnLabel.textContent = (mods.STYLE_PRESETS[selectedStyleId] || mods.STYLE_PRESETS.natural).label;
+			selectedTableStyleId = cfg.tableStylePreset;
+			tableStyleBtnLabel.textContent = (mods.TABLE_STYLE_PRESETS[selectedTableStyleId] || mods.TABLE_STYLE_PRESETS.explain).label;
 			const cachedCount = allFormulas.filter((f) => Object.prototype.hasOwnProperty.call(cachedRecords, f.key)).length;
 			const mathPages = new Set(allFormulas.map((f) => f.pageIndex));
 			const curPage = getCurrentPageIndex(reader);
@@ -2271,14 +2419,15 @@ async function togglePopover(reader, doc, anchorBtn) {
 						textContent: "Save",
 						style: { fontSize: "11px", padding: "3px 9px", marginTop: "4px" },
 						onClick: async () => {
-							await cacheStore.putFormulas(docKey, style.styleHash, [{
+							const targetStyle = f.kind === "table" ? stylesInfo.tableStyle : stylesInfo.formulaStyle;
+							await cacheStore.putFormulas(docKey, targetStyle.styleHash, [{
 								key: f.key,
 								kind: f.kind,
 								pageIndex: f.pageIndex,
 								rawText: f.rawText,
 								spokenText: mods.sanitizeSpokenText(input.value),
 								edited: true,
-							}], { styleLabel: style.label, model: cfg.model });
+							}], { styleLabel: targetStyle.label, model: cfg.model });
 							await updateToolbarBadge(reader);
 							await refreshView();
 						},
@@ -2470,6 +2619,11 @@ async function togglePopover(reader, doc, anchorBtn) {
 	};
 	onStyleSelected = async (styleId) => {
 		setPref("stylePreset", styleId);
+		await updateToolbarBadge(reader);
+		await refreshView();
+	};
+	onTableStyleSelected = async (tableStyleId) => {
+		setPref("tableStylePreset", tableStyleId);
 		await updateToolbarBadge(reader);
 		await refreshView();
 	};
