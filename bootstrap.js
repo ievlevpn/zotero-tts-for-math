@@ -63,11 +63,18 @@ let onRenderToolbar = null;
 const protoPatches = []; // { proto, name, original }
 // Per-internalReader active SDT overlay restore handles
 const activeOverlays = new WeakMap();
-// Per-sdt.structure cached formula discovery (keyed by `${includeDisplay}:${includeInline}`)
+// Per-sdt.structure cached formula discovery (keyed by `${includeDisplay}:${includeInline}:${includeTables}`)
 // so checking cache coverage on a 164-page book is instant and never disturbs an active overlay.
 const extractedFormulaCache = new WeakMap();
+// Per-sdt.structure in-flight async discovery promises (single-flight deduplication)
+const extractedFormulaInFlight = new WeakMap();
 // Per-reader active enhancement job { abortController, promise, status }
 const activeJobs = new WeakMap();
+// All active AbortControllers across manual jobs, JIT prefetch, and startup enhance
+const activeAbortControllers = new Set();
+// Per-reader active AbortControllers so tab close cancels in-flight work cleanly
+const readerAbortControllers = new WeakMap();
+const readerUnloadHooked = new WeakSet();
 // Per-reader toolbar button & popover references
 const readerUI = new WeakMap();
 // Per-reader last seen Read Aloud page index (for JIT page-ahead prefetch)
@@ -411,16 +418,23 @@ function createZoteroCliRunner(tmpDir) {
 			}
 
 			try {
-				if (stdin !== undefined && stdin !== null && proc.stdin) {
-					await proc.stdin.write(String(stdin));
-					await proc.stdin.close();
-				} else if (proc.stdin) {
-					await proc.stdin.close();
-				}
+				// Drain stdout/stderr concurrently with writing & closing stdin to
+				// eliminate OS pipe buffer deadlocks on large CLI prompts/outputs.
+				const writeStdin = (async () => {
+					if (!proc.stdin) return;
+					try {
+						if (stdin !== undefined && stdin !== null) {
+							await proc.stdin.write(String(stdin));
+						}
+					} finally {
+						try { await proc.stdin.close(); } catch {}
+					}
+				})();
 				const [stdout, stderr, waitRes] = await Promise.all([
 					readPipeAll(proc.stdout),
 					readPipeAll(proc.stderr),
 					proc.wait(),
+					writeStdin.catch(() => {}),
 				]);
 				if (signal?.aborted) {
 					const err = new Error("Request cancelled");
@@ -575,7 +589,7 @@ function restoreOverlay(internal) {
 	}
 }
 
-function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
+async function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
 	const structure = waive(sdt?.structure);
 	if (!structure) return [];
 	const optKey = `${cfg.includeDisplay ? 1 : 0}:${cfg.includeInline ? 1 : 0}:${cfg.includeTables ? 1 : 0}`;
@@ -586,18 +600,28 @@ function getCachedFormulasForSDT(internal, sdt, cfg, pageFilter = null) {
 	}
 	let all = byOpt.get(optKey);
 	if (!all) {
-		const hadOv = activeOverlays.has(internal);
-		if (hadOv) restoreOverlay(internal);
-		try {
-			all = mods.extractFormulasFromSDT(structure, {
+		let inFlightByOpt = extractedFormulaInFlight.get(structure);
+		if (!inFlightByOpt) {
+			inFlightByOpt = new Map();
+			extractedFormulaInFlight.set(structure, inFlightByOpt);
+		}
+		let scanPromise = inFlightByOpt.get(optKey);
+		if (!scanPromise) {
+			const hadOv = activeOverlays.has(internal);
+			if (hadOv) restoreOverlay(internal);
+			scanPromise = mods.extractFormulasFromSDTAsync(structure, {
 				includeDisplay: cfg.includeDisplay,
 				includeInline: cfg.includeInline,
 				includeTables: cfg.includeTables,
+			}).then((found) => {
+				byOpt.set(optKey, found);
+				return found;
+			}).finally(() => {
+				if (inFlightByOpt.get(optKey) === scanPromise) inFlightByOpt.delete(optKey);
 			});
-			byOpt.set(optKey, all);
-		} finally {
-			// Caller re-applies overlay if needed
+			inFlightByOpt.set(optKey, scanPromise);
 		}
+		all = await scanPromise;
 	}
 	return pageFilter ? all.filter((f) => pageFilter.has(f.pageIndex)) : all;
 }
@@ -610,7 +634,7 @@ async function applyOverlayForReader(reader, internal, sdt) {
 	const structure = waive(sdt?.structure);
 	if (!structure) return { applied: 0, total: 0, formulas: [] };
 
-	const formulas = getCachedFormulasForSDT(internal, sdt, cfg);
+	const formulas = await getCachedFormulasForSDT(internal, sdt, cfg);
 	if (!formulas.length) return { applied: 0, total: 0, formulas: [] };
 
 	const docKey = await getDocKey(reader);
@@ -620,7 +644,9 @@ async function applyOverlayForReader(reader, internal, sdt) {
 		return { applied: 0, total: formulas.length, formulas };
 	}
 
-	const result = mods.applyDescriptionsToSDT(structure, formulas, descriptions, {
+	// Guard against concurrent overlay races across awaits
+	restoreOverlay(internal);
+	const result = await mods.applyDescriptionsToSDTAsync(structure, formulas, descriptions, {
 		clone: (val) => cloneIntoReader(val, reader),
 	});
 	if (result.totalApplied > 0) {
@@ -633,6 +659,47 @@ async function applyOverlayForReader(reader, internal, sdt) {
 		} catch {}
 	}
 	return { applied: result.totalApplied, total: formulas.length, formulas };
+}
+
+function yieldToEventLoop() {
+	return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function trackAbortController(reader, controller) {
+	activeAbortControllers.add(controller);
+	if (reader) {
+		let set = readerAbortControllers.get(reader);
+		if (!set) {
+			set = new Set();
+			readerAbortControllers.set(reader, set);
+		}
+		set.add(controller);
+	}
+	return () => {
+		activeAbortControllers.delete(controller);
+		if (reader) readerAbortControllers.get(reader)?.delete(controller);
+	};
+}
+
+function abortReaderControllers(reader) {
+	const set = readerAbortControllers.get(reader);
+	if (!set) return;
+	for (const ac of [...set]) {
+		try { ac.abort(); } catch {}
+	}
+	set.clear();
+}
+
+function hookReaderUnload(reader, win) {
+	if (!reader || !win || isDead(win) || readerUnloadHooked.has(reader)) return;
+	readerUnloadHooked.add(reader);
+	try {
+		win.addEventListener("unload", () => {
+			abortReaderControllers(reader);
+			const intr = waive(reader?._internalReader);
+			if (intr) restoreOverlay(intr);
+		}, { once: true });
+	} catch {}
 }
 
 // Pure JS AbortController that works identically in Zotero's XPCOM bootstrap
@@ -730,7 +797,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	const hadOverlay = activeOverlays.has(internal);
 	const docKey = await getDocKey(reader);
 	const style = mods.resolveStylePrompt(cfg);
-	const discovered = getCachedFormulasForSDT(internal, sdt, cfg, pageFilter);
+	const discovered = await getCachedFormulasForSDT(internal, sdt, cfg, pageFilter);
 	const allFormulas = formulaKeys ? discovered.filter((f) => formulaKeys.has(f.key)) : discovered;
 	if (hadOverlay && !activeOverlays.has(internal)) {
 		try { await applyOverlayForReader(reader, internal, sdt); } catch {}
@@ -856,34 +923,35 @@ async function enhanceReaderFormulas(reader, options = {}) {
 			checkAborted();
 			const chunkCrops = [];
 
-			while (pageCursor < pageIndices.length && chunkCrops.length < targetUniquePerChunk) {
-				checkAborted();
-				const pIdx = pageIndices[pageCursor++];
-				onProgress({
-					phase: "cropping",
-					pagesDone,
-					pagesTotal: pageIndices.length,
-					totalFormulas: pendingAll.length,
-					completedFormulas: enhancedCount,
-					localResolved: localResolvedCount,
-				});
-				const pageCrops = await mods.renderAndCropPageFormulas(
-					pdfInfo.app.pdfDocument,
-					pIdx,
-					byPage.get(pIdx),
-					renderDoc,
-					{
-						cropScale: cfg.cropScale,
-						waiveXrays: waive,
-						cloneInto: Cu ? Cu.cloneInto.bind(Cu) : null,
-						targetWindow: pdfInfo.win,
-					}
-				);
-				chunkCrops.push(...pageCrops);
-				pagesDone++;
-			}
-
 			try {
+				while (pageCursor < pageIndices.length && chunkCrops.length < targetUniquePerChunk) {
+					checkAborted();
+					const pIdx = pageIndices[pageCursor++];
+					onProgress({
+						phase: "cropping",
+						pagesDone,
+						pagesTotal: pageIndices.length,
+						totalFormulas: pendingAll.length,
+						completedFormulas: enhancedCount,
+						localResolved: localResolvedCount,
+					});
+					const pageCrops = await mods.renderAndCropPageFormulas(
+						pdfInfo.app.pdfDocument,
+						pIdx,
+						byPage.get(pIdx),
+						renderDoc,
+						{
+							cropScale: cfg.cropScale,
+							waiveXrays: waive,
+							cloneInto: Cu ? Cu.cloneInto.bind(Cu) : null,
+							targetWindow: pdfInfo.win,
+						}
+					);
+					chunkCrops.push(...pageCrops);
+					pagesDone++;
+					await yieldToEventLoop();
+				}
+
 				const { unique, groups, reusedFromCache } = mods.dedupeVisualCrops(chunkCrops, visualIndex);
 				reusedCacheCount += reusedFromCache.length;
 				dedupedInRun += (chunkCrops.length - unique.length - reusedFromCache.length);
@@ -916,6 +984,10 @@ async function enhanceReaderFormulas(reader, options = {}) {
 				});
 
 				const callPayloads = [];
+				const sheetEncodeOpts = {
+					targetWindow: pdfInfo.win,
+					exportFunction: Cu ? Cu.exportFunction.bind(Cu) : null,
+				};
 				for (let s = 0; s < plannedSheets.length; s += sheetsPerCall) {
 					const slice = plannedSheets.slice(s, s + sheetsPerCall);
 					// Renumber badges cleanly F1..Fk per API call
@@ -923,6 +995,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 					const imageDataUrls = [];
 					const manifestItems = [];
 					for (const sheet of slice) {
+						checkAborted();
 						for (const it of sheet.items) {
 							it.badge = `F${++badgeNum}`;
 							manifestItems.push({
@@ -933,7 +1006,8 @@ async function enhanceReaderFormulas(reader, options = {}) {
 								formula: it.formula,
 							});
 						}
-						imageDataUrls.push(mods.composeContactSheetDataUrl(renderDoc, sheet));
+						imageDataUrls.push(await mods.composeContactSheetDataUrlAsync(renderDoc, sheet, sheetEncodeOpts));
+						await yieldToEventLoop();
 					}
 					callPayloads.push({ imageDataUrls, manifestItems });
 				}
@@ -1218,12 +1292,13 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 
 	(async () => {
 		let pagesToQueue = [];
+		let untrackAbort = null;
 		try {
 			const sdt = waive(await internal._loadSDT());
 			const docKey = await getDocKey(reader);
 			const style = mods.resolveStylePrompt(cfg);
 			const existing = await cacheStore.getStyleEntries(docKey, style.styleHash);
-			const allFormulas = sdt?.structure ? getCachedFormulasForSDT(internal, sdt, cfg) : null;
+			const allFormulas = sdt?.structure ? await getCachedFormulasForSDT(internal, sdt, cfg) : null;
 
 			const pageHasUncached = (p) => {
 				if (!allFormulas) return true;
@@ -1250,7 +1325,9 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 			for (const p of pagesToQueue) inFlight.add(p);
 
 			const pageSet = new Set(pagesToQueue);
-			const res = await enhanceReaderFormulas(reader, { pageFilter: pageSet });
+			const abortController = createAbortController();
+			untrackAbort = trackAbortController(reader, abortController);
+			const res = await enhanceReaderFormulas(reader, { pageFilter: pageSet, signal: abortController.signal });
 			if (res.enhanced > 0 && res.updatedFormulas?.length) {
 				const descriptions = await cacheStore.getStyleEntries(docKey, style.styleHash);
 				for (const p of pagesToQueue) {
@@ -1264,6 +1341,7 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 				Zotero.debug(`TTS for Math: JIT prefetch error - ${e}`);
 			}
 		} finally {
+			if (untrackAbort) untrackAbort();
 			for (const p of pagesToQueue) inFlight.delete(p);
 		}
 	})();
@@ -1299,11 +1377,12 @@ function attachReadAloudHooks(reader) {
 						// call when startPage is uncached so we don't pay a 2nd CLI invocation
 						// 10ms later for page 2.
 						if (cfg.autoJit && isProviderConfigured(cfg)) {
+							let untrackStartAbort = null;
 							try {
 								const docKey = await getDocKey(ownerReader);
 								const style = mods.resolveStylePrompt(cfg);
 								const existing = await cacheStore.getStyleEntries(docKey, style.styleHash);
-								const startFormulas = getCachedFormulasForSDT(self, sdt, cfg, new Set([startPage]));
+								const startFormulas = await getCachedFormulasForSDT(self, sdt, cfg, new Set([startPage]));
 								const startNeedsWork = startFormulas.some((f) => !Object.prototype.hasOwnProperty.call(existing, f.key));
 								if (startNeedsWork) {
 									const startupPages = new Set([startPage]);
@@ -1312,14 +1391,20 @@ function attachReadAloudHooks(reader) {
 										const numPages = Number(pdfInfo?.app?.pdfDocument?.numPages) || 0;
 										if (startPage + 1 < numPages) startupPages.add(startPage + 1);
 									}
+									const startAbort = createAbortController();
+									untrackStartAbort = trackAbortController(ownerReader, startAbort);
 									setToolbarBusy(ownerReader, true);
 									await enhanceReaderFormulas(ownerReader, {
 										pageFilter: startupPages,
+										signal: startAbort.signal,
 									});
 								}
 							} catch (e) {
-								Zotero.debug(`TTS for Math: JIT start-page enhance skipped - ${e}`);
+								if (e?.name !== "AbortError") {
+									Zotero.debug(`TTS for Math: JIT start-page enhance skipped - ${e}`);
+								}
 							} finally {
+								if (untrackStartAbort) untrackStartAbort();
 								setToolbarBusy(ownerReader, false);
 							}
 						}
@@ -1997,7 +2082,9 @@ async function togglePopover(reader, doc, anchorBtn) {
 	const onKeyDown = (ev) => {
 		if (ev.key === "Escape") closePopover();
 	};
-	win.setTimeout(() => {
+	let popoverClosed = false;
+	const bindTimer = win.setTimeout(() => {
+		if (popoverClosed) return;
 		doc.addEventListener("mousedown", onOutsideClick, true);
 		doc.addEventListener("keydown", onKeyDown, true);
 	}, 0);
@@ -2006,6 +2093,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 		el: panel,
 		btn: anchorBtn,
 		cleanup: () => {
+			popoverClosed = true;
+			try { win.clearTimeout(bindTimer); } catch {}
 			doc.removeEventListener("mousedown", onOutsideClick, true);
 			doc.removeEventListener("keydown", onKeyDown, true);
 			panel.remove();
@@ -2063,7 +2152,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 				return;
 			}
 			const hadOv = activeOverlays.has(internal);
-			const allFormulas = getCachedFormulasForSDT(internal, sdt, cfg);
+			const allFormulas = await getCachedFormulasForSDT(internal, sdt, cfg);
 			if (hadOv && !activeOverlays.has(internal)) {
 				try { await applyOverlayForReader(reader, internal, sdt); } catch {}
 			}
@@ -2309,6 +2398,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		}
 
 		const abortController = createAbortController();
+		const untrackAbort = trackAbortController(reader, abortController);
 		const job = {
 			abortController,
 			lastProgress: { phase: "preparing" },
@@ -2347,6 +2437,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}
 			await updateToolbarBadge(reader);
 		} finally {
+			untrackAbort();
 			activeJobs.delete(reader);
 			setToolbarBusy(reader, false);
 			job.emit({ type: "finished" });
@@ -2406,6 +2497,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 function addToolbarButton(reader, doc, append) {
 	if (reader.type !== "pdf") return;
 	ensureReadAloudHooks(reader);
+	hookReaderUnload(reader, doc?.defaultView || reader?._iframeWindow);
 
 	const btn = h(doc, "button", {
 		className: "toolbar-button tfm-toolbar-btn",
@@ -2468,10 +2560,14 @@ function addToolbarButton(reader, doc, append) {
 // --- Plugin Lifecycle ------------------------------------------------------
 
 function ensureReadAloudHooks(reader) {
+	hookReaderUnload(reader, reader?._iframeWindow);
 	if (attachReadAloudHooks(reader)) return;
 	if (reader?._initPromise && typeof reader._initPromise.then === "function") {
 		reader._initPromise.then(() => {
-			if (running) attachReadAloudHooks(reader);
+			if (running) {
+				hookReaderUnload(reader, reader?._iframeWindow);
+				attachReadAloudHooks(reader);
+			}
 		}, () => {});
 	}
 }
@@ -2593,7 +2689,12 @@ function shutdown({ id }) {
 	running = false;
 	closePopover();
 
-	// Cancel any in-flight enhancement jobs
+	// Cancel all in-flight enhancement jobs, JIT prefetches, and startup subprocesses
+	for (const ac of [...activeAbortControllers]) {
+		try { ac.abort(); } catch {}
+	}
+	activeAbortControllers.clear();
+
 	for (const reader of Zotero.Reader._readers || []) {
 		const job = activeJobs.get(reader);
 		if (job?.abortController) {

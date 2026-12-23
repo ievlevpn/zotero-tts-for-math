@@ -1049,6 +1049,174 @@ test("parseAgyModelsOutput sorts fast -low models first and buildModelChoices se
 	assert.equal(choices.otherBackends[0].protocol, "agy_cli");
 });
 
+test("URL_OR_EMAIL_RE stays linear on 50k-char unspaced strings and still filters emails", () => {
+	const longUnspaced = "a".repeat(50000);
+	const block = {
+		type: "paragraph",
+		anchor: { pageRects: [[0, 10, 10, 100, 20]] },
+		content: [{ text: longUnspaced, anchor: { pageRects: [[0, 10, 10, 100, 20]] } }],
+	};
+	const t0 = Date.now();
+	const found = formulas.detectInlineFormulasInBlock(block, [0]);
+	const elapsed = Date.now() - t0;
+	assert.equal(found.length, 0);
+	assert.ok(elapsed < 100, `Expected linear-time scan (<100ms), took ${elapsed}ms`);
+
+	const emailBlock = {
+		type: "paragraph",
+		anchor: { pageRects: [[0, 10, 10, 100, 20]] },
+		content: [{ text: "Contact author@example.com for α + β = γ", anchor: { pageRects: [[0, 10, 10, 100, 20]] } }],
+	};
+	assert.equal(formulas.detectInlineFormulasInBlock(emailBlock, [0]).length, 0, "emails must still be skipped");
+	assert.equal(formulas.looksLikeMisclassifiedDisplayEquation({
+		type: "paragraph",
+		content: [{ text: "x@y.org = α + β" }],
+	}), false, "display fallback must still skip emails");
+});
+
+test("cacheStore caps in-memory docs with LRU eviction and writes compact JSON", async () => {
+	const disk = new Map();
+	const store = cache.createCacheStore({
+		dir: "/mem-cap",
+		maxMemoryDocs: 3,
+		joinPath: (a, b) => `${a}/${b}`,
+		ensureDir: async () => {},
+		readText: async (p) => disk.get(p) ?? null,
+		writeText: async (p, text) => { disk.set(p, text); },
+		removeFile: async (p) => { disk.delete(p); },
+		listFiles: async () => [...disk.entries()].map(([p, text]) => ({
+			path: p,
+			name: p.split("/").pop(),
+			size: Buffer.byteLength(text, "utf8"),
+		})),
+	});
+	assert.equal(cache.MAX_MEMORY_DOCS, 8);
+
+	for (let i = 1; i <= 5; i++) {
+		await store.putFormulas(`doc-${i}`, "styleA", [
+			{ key: `k${i}`, kind: "display", pageIndex: 0, rawText: `x_${i}`, spokenText: `x sub ${i}` },
+		]);
+	}
+	await store.flush();
+	assert.equal(store.memorySize(), 3, "memory Map should evict oldest docs above cap");
+
+	// Compact JSON: no pretty-printing newlines
+	const raw = disk.get("/mem-cap/doc-5.json");
+	assert.ok(raw && !raw.includes("\n  "), "cache JSON should be compact without indentation");
+
+	// Evicted doc-1 still reloads cleanly from disk
+	const entries1 = await store.getStyleEntries("doc-1", "styleA");
+	assert.equal(entries1.k1, "x sub 1");
+	assert.equal(store.memorySize(), 3, "reloading evicted doc keeps memory capped");
+});
+
+test("sprites caps oversized page canvas pixels while preserving normal page cropScale", async () => {
+	// Normal US Letter page at scale 2.0 (1224 x 1584 = 1.94M px <= 16M) keeps exact requested scale
+	assert.equal(sprites.computeEffectivePageScale(1224, 1584, 2.0), 2.0);
+
+	// Oversized poster/CAD page (e.g. 6000x6000 pts at scale 2.0 -> 12000x12000 = 144M px) is capped <= 16M px
+	const createdCanvases = [];
+	const mockCtx = {
+		fillStyle: "",
+		fillRect() {},
+		drawImage() {},
+		getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4).fill(255) }),
+	};
+	const mockDoc = {
+		createElement(tag) {
+			assert.equal(tag, "canvas");
+			const c = {
+				width: 0,
+				height: 0,
+				maxWidth: 0,
+				maxHeight: 0,
+				getContext: () => mockCtx,
+			};
+			const orig = c;
+			const proxy = new Proxy(orig, {
+				set(target, prop, val) {
+					target[prop] = val;
+					if (prop === "width" && val > target.maxWidth) target.maxWidth = val;
+					if (prop === "height" && val > target.maxHeight) target.maxHeight = val;
+					return true;
+				},
+			});
+			createdCanvases.push(proxy);
+			return proxy;
+		},
+	};
+	const mockPdfDoc = {
+		async getPage() {
+			return {
+				getViewport: ({ scale }) => ({
+					scale,
+					width: 6000 * scale,
+					height: 6000 * scale,
+					convertToViewportRectangle: ([x1, y1, x2, y2]) => [x1 * scale, y1 * scale, x2 * scale, y2 * scale],
+				}),
+				render: () => ({ promise: Promise.resolve() }),
+				cleanup() {},
+			};
+		},
+	};
+	const crops = await sprites.renderAndCropPageFormulas(
+		mockPdfDoc,
+		0,
+		[{ key: "f1", kind: "display", pageRects: [[0, 100, 100, 300, 150]], cropRect: [0, 100, 100, 300, 150] }],
+		mockDoc,
+		{ cropScale: 2.0 }
+	);
+	assert.equal(crops.length, 1);
+	const pageCanvas = createdCanvases[0];
+	assert.ok(
+		pageCanvas.maxWidth * pageCanvas.maxHeight <= sprites.MAX_PAGE_CANVAS_PIXELS,
+		`pageCanvas ${pageCanvas.maxWidth}x${pageCanvas.maxHeight} must stay <= ${sprites.MAX_PAGE_CANVAS_PIXELS} pixels`
+	);
+	assert.equal(pageCanvas.width, 0, "pageCanvas must be released after render");
+	sprites.releaseCrops(crops);
+});
+
+test("extractFormulasFromSDTAsync and applyDescriptionsToSDTAsync match sync output and short-circuit block pageRects", async () => {
+	// Include a corrupted/poisoned textMap getter on a child node of a block that ALREADY has block.anchor.pageRects
+	let textMapAccessed = false;
+	const poisonedNode = {
+		text: "E = mc²",
+		anchor: {
+			get textMap() {
+				textMapAccessed = true;
+				return "0,0,0,10,10";
+			},
+		},
+	};
+	const structure = {
+		content: [
+			{
+				type: "math",
+				anchor: { pageRects: [[0, 50, 100, 200, 130]] },
+				content: [poisonedNode],
+			},
+			{
+				type: "paragraph",
+				anchor: { pageRects: [[1, 50, 200, 400, 220]] },
+				content: [{ text: "We observe α + β = γ in practice.", anchor: { pageRects: [[1, 50, 200, 400, 220]] } }],
+			},
+		],
+	};
+
+	const syncFound = formulas.extractFormulasFromSDT(structure);
+	assert.equal(textMapAccessed, false, "collectBlockPageRects should short-circuit when block.anchor.pageRects exists");
+	const asyncFound = await formulas.extractFormulasFromSDTAsync(structure, { yieldEvery: 16 });
+	assert.deepEqual(asyncFound, syncFound);
+
+	const descMap = {};
+	for (const f of asyncFound) descMap[f.key] = `spoken ${f.rawText}`;
+	const applied = await formulas.applyDescriptionsToSDTAsync(structure, asyncFound, descMap, { yieldEvery: 16 });
+	assert.equal(applied.totalApplied, asyncFound.length);
+	assert.equal(structure.content[0].content[0].text, "spoken E = mc²");
+	applied.restore();
+	assert.equal(structure.content[0].content[0].text, "E = mc²");
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {

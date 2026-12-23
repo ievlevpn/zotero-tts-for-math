@@ -8,6 +8,7 @@
  */
 
 const CACHE_SCHEMA_VERSION = 1;
+const MAX_MEMORY_DOCS = 8;
 
 function sanitizeDocKey(key) {
 	return String(key || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
@@ -98,9 +99,28 @@ function createEmptyDocCache(docKey) {
 }
 
 function createCacheStore(io) {
-	const memory = new Map(); // docKey -> parsed cache object
+	const memory = new Map(); // docKey -> parsed cache object (LRU order)
 	const loadPromises = new Map(); // docKey -> in-flight loadDoc promise (single-flight)
 	const writeChains = new Map(); // docKey -> Promise serializing disk writes
+	const maxMemoryDocs = Math.max(1, Number(io.maxMemoryDocs) || MAX_MEMORY_DOCS);
+
+	function touchMemory(docKey, data) {
+		if (memory.has(docKey)) memory.delete(docKey);
+		memory.set(docKey, data);
+		let scanned = 0;
+		while (memory.size > maxMemoryDocs && scanned < memory.size) {
+			const oldestKey = memory.keys().next().value;
+			if (oldestKey === docKey) break;
+			if (writeChains.has(oldestKey)) {
+				const val = memory.get(oldestKey);
+				memory.delete(oldestKey);
+				memory.set(oldestKey, val);
+				scanned++;
+				continue;
+			}
+			memory.delete(oldestKey);
+		}
+	}
 
 	function pathFor(docKey) {
 		return io.joinPath(io.dir, `${sanitizeDocKey(docKey)}.json`);
@@ -108,7 +128,11 @@ function createCacheStore(io) {
 
 	async function loadDoc(docKey) {
 		if (!docKey) return createEmptyDocCache("unknown");
-		if (memory.has(docKey)) return memory.get(docKey);
+		if (memory.has(docKey)) {
+			const hit = memory.get(docKey);
+			touchMemory(docKey, hit);
+			return hit;
+		}
 		if (loadPromises.has(docKey)) return loadPromises.get(docKey);
 
 		const p = (async () => {
@@ -125,7 +149,7 @@ function createCacheStore(io) {
 				// Missing or corrupt cache file -> start fresh
 			}
 			if (!data) data = createEmptyDocCache(docKey);
-			memory.set(docKey, data);
+			touchMemory(docKey, data);
 			return data;
 		})();
 
@@ -139,14 +163,14 @@ function createCacheStore(io) {
 
 	function saveDoc(docKey, data) {
 		if (!docKey || !data) return Promise.resolve();
-		memory.set(docKey, data);
+		touchMemory(docKey, data);
 		const prev = writeChains.get(docKey) || Promise.resolve();
 		// Serialize writes per docKey so concurrent batches never collide on the
 		// same `.tmp` file, and snapshot the latest in-memory state on each flush.
 		const next = prev.catch(() => {}).then(async () => {
 			await io.ensureDir(io.dir);
 			const latest = memory.get(docKey) || data;
-			await io.writeText(pathFor(docKey), JSON.stringify(latest, null, 2));
+			await io.writeText(pathFor(docKey), JSON.stringify(latest));
 		});
 		writeChains.set(docKey, next);
 		next.finally(() => {
@@ -342,6 +366,10 @@ function createCacheStore(io) {
 		else memory.clear();
 	}
 
+	function memorySize() {
+		return memory.size;
+	}
+
 	return {
 		loadDoc,
 		getStyleEntries,
@@ -355,6 +383,7 @@ function createCacheStore(io) {
 		clearAll,
 		stats,
 		evictMemory,
+		memorySize,
 	};
 }
 
@@ -395,6 +424,7 @@ function createZoteroCacheStore(dirPath) {
 if (typeof module !== "undefined" && module.exports) {
 	module.exports = {
 		CACHE_SCHEMA_VERSION,
+		MAX_MEMORY_DOCS,
 		sanitizeDocKey,
 		createEmptyUsageTotals,
 		addUsageTotals,

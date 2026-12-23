@@ -381,6 +381,17 @@ function computeCanvasFingerprint(doc, sourceCanvas) {
 	}
 }
 
+const MAX_PAGE_CANVAS_PIXELS = 16_000_000;
+
+function computeEffectivePageScale(viewportWidth, viewportHeight, requestedScale, maxPixels = MAX_PAGE_CANVAS_PIXELS) {
+	const w = Math.max(1, Math.ceil(Number(viewportWidth) || 0));
+	const h = Math.max(1, Math.ceil(Number(viewportHeight) || 0));
+	const pixels = w * h;
+	if (!Number.isFinite(pixels) || pixels <= maxPixels) return requestedScale;
+	// Conservative factor (0.995) keeps ceil(w) * ceil(h) strictly <= maxPixels
+	return Math.max(0.1, requestedScale * Math.sqrt(maxPixels / pixels) * 0.995);
+}
+
 // Render a single PDF page via pdf.js onto an offscreen canvas in the reader's
 // own document (avoiding cross-compartment canvas/viewport Xray errors) and
 // crop every formula on that page.
@@ -389,7 +400,8 @@ async function renderAndCropPageFormulas(pdfDocument, pageIndex, pageFormulas, d
 	const waive = options.waiveXrays || ((v) => v);
 	const cloneInto = options.cloneInto || null;
 	const targetWin = options.targetWindow || doc.defaultView || null;
-	const scale = Number(options.cropScale) || DEFAULT_CROP_SCALE;
+	const requestedScale = Number(options.cropScale) || DEFAULT_CROP_SCALE;
+	const maxPagePixels = Number(options.maxPagePixels) || MAX_PAGE_CANVAS_PIXELS;
 
 	const cloneForWin = (val) => {
 		if (!cloneInto || !targetWin) return val;
@@ -402,7 +414,11 @@ async function renderAndCropPageFormulas(pdfDocument, pageIndex, pageFormulas, d
 
 	const pdfDoc = waive(pdfDocument);
 	const page = waive(await pdfDoc.getPage(pageIndex + 1));
-	const viewport = waive(page.getViewport(cloneForWin({ scale })));
+	let viewport = waive(page.getViewport(cloneForWin({ scale: requestedScale })));
+	const effectiveScale = computeEffectivePageScale(viewport.width, viewport.height, requestedScale, maxPagePixels);
+	if (effectiveScale < requestedScale) {
+		viewport = waive(page.getViewport(cloneForWin({ scale: effectiveScale })));
+	}
 
 	// Prefer creating the canvas inside targetWin.document so pdf.js renders
 	// into a same-compartment 2D context.
@@ -456,63 +472,117 @@ async function renderAndCropPageFormulas(pdfDocument, pageIndex, pageFormulas, d
 	return crops;
 }
 
-// Draw a 2D shelf-packed batch of cropped canvases into a compact labeled
-// contact-sheet data URL (PNG if compact, else high-quality JPEG).
-function composeContactSheetDataUrl(doc, batch) {
+function drawContactSheet(doc, batch) {
 	const sheet = doc.createElement("canvas");
 	sheet.width = Math.max(1, Math.ceil(batch.width));
 	sheet.height = Math.max(1, Math.ceil(batch.height));
 
-	try {
-		const ctx = sheet.getContext("2d");
-		if (!ctx) throw new Error("Failed to acquire 2D canvas context for contact sheet");
+	const ctx = sheet.getContext("2d");
+	if (!ctx) {
+		sheet.width = 0;
+		sheet.height = 0;
+		throw new Error("Failed to acquire 2D canvas context for contact sheet");
+	}
+
+	ctx.fillStyle = "#ffffff";
+	ctx.fillRect(0, 0, sheet.width, sheet.height);
+
+	let lastRowY = -1;
+	for (let i = 0; i < batch.items.length; i++) {
+		const item = batch.items[i];
+
+		// Subtle horizontal divider between shelves
+		if (lastRowY >= 0 && item.y > lastRowY) {
+			ctx.strokeStyle = "#e2e6ee";
+			ctx.lineWidth = 1;
+			ctx.beginPath();
+			ctx.moveTo(0, item.y + 0.5);
+			ctx.lineTo(sheet.width, item.y + 0.5);
+			ctx.stroke();
+		}
+		lastRowY = item.y;
+
+		// High-contrast compact badge pill on the left of each crop (blue=display, teal=inline, purple=table)
+		const pillX = item.x;
+		const pillY = item.y + Math.round((item.rowH - BADGE_H) / 2);
+		ctx.fillStyle = item.formula.kind === "table"
+			? "#7c3aed"
+			: item.formula.kind === "display" ? "#1d4ed8" : "#0f766e";
+		drawRoundedRect(ctx, pillX, pillY, BADGE_W, BADGE_H, 4);
+		ctx.fill();
 
 		ctx.fillStyle = "#ffffff";
-		ctx.fillRect(0, 0, sheet.width, sheet.height);
+		ctx.font = "bold 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+		ctx.textAlign = "center";
+		ctx.textBaseline = "middle";
+		ctx.fillText(item.badge, pillX + BADGE_W / 2, pillY + BADGE_H / 2 + 0.5);
 
-		let lastRowY = -1;
-		for (let i = 0; i < batch.items.length; i++) {
-			const item = batch.items[i];
+		// Draw cropped formula right next to its badge
+		const drawX = pillX + BADGE_W + BADGE_GAP;
+		const drawY = item.y + Math.round((item.rowH - item.drawH) / 2);
+		ctx.imageSmoothingEnabled = true;
+		ctx.imageSmoothingQuality = "high";
+		ctx.drawImage(item.canvas, 0, 0, item.width, item.height, drawX, drawY, item.drawW, item.drawH);
+	}
 
-			// Subtle horizontal divider between shelves
-			if (lastRowY >= 0 && item.y > lastRowY) {
-				ctx.strokeStyle = "#e2e6ee";
-				ctx.lineWidth = 1;
-				ctx.beginPath();
-				ctx.moveTo(0, item.y + 0.5);
-				ctx.lineTo(sheet.width, item.y + 0.5);
-				ctx.stroke();
-			}
-			lastRowY = item.y;
+	return sheet;
+}
 
-			// High-contrast compact badge pill on the left of each crop (blue=display, teal=inline, purple=table)
-			const pillX = item.x;
-			const pillY = item.y + Math.round((item.rowH - BADGE_H) / 2);
-			ctx.fillStyle = item.formula.kind === "table"
-				? "#7c3aed"
-				: item.formula.kind === "display" ? "#1d4ed8" : "#0f766e";
-			drawRoundedRect(ctx, pillX, pillY, BADGE_W, BADGE_H, 4);
-			ctx.fill();
-
-			ctx.fillStyle = "#ffffff";
-			ctx.font = "bold 11.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
-			ctx.textAlign = "center";
-			ctx.textBaseline = "middle";
-			ctx.fillText(item.badge, pillX + BADGE_W / 2, pillY + BADGE_H / 2 + 0.5);
-
-			// Draw cropped formula right next to its badge
-			const drawX = pillX + BADGE_W + BADGE_GAP;
-			const drawY = item.y + Math.round((item.rowH - item.drawH) / 2);
-			ctx.imageSmoothingEnabled = true;
-			ctx.imageSmoothingQuality = "high";
-			ctx.drawImage(item.canvas, 0, 0, item.width, item.height, drawX, drawY, item.drawW, item.drawH);
-		}
-
+// Draw a 2D shelf-packed batch of cropped canvases into a compact labeled
+// contact-sheet data URL (PNG if compact, else high-quality JPEG).
+function composeContactSheetDataUrl(doc, batch) {
+	const sheet = drawContactSheet(doc, batch);
+	try {
 		const png = sheet.toDataURL("image/png");
 		if (png.length * 0.75 <= MAX_PNG_BYTES) {
 			return png;
 		}
 		return sheet.toDataURL("image/jpeg", 0.88);
+	} finally {
+		sheet.width = 0;
+		sheet.height = 0;
+	}
+}
+
+async function canvasToDataUrlAsync(doc, canvas, mimeType, quality, options = {}) {
+	const win = options.targetWindow || doc?.defaultView || null;
+	const FileReaderCtor = win?.FileReader || (typeof FileReader !== "undefined" ? FileReader : null);
+	const exportFn = options.exportFunction || null;
+	if (typeof canvas.toBlob === "function" && FileReaderCtor) {
+		try {
+			const blob = await new Promise((resolve) => {
+				const rawCb = (b) => resolve(b || null);
+				const cb = (exportFn && win) ? exportFn(rawCb, win) : rawCb;
+				if (quality !== undefined) canvas.toBlob(cb, mimeType, quality);
+				else canvas.toBlob(cb, mimeType);
+			});
+			if (blob) {
+				const url = await new Promise((resolve, reject) => {
+					const fr = new FileReaderCtor();
+					fr.onload = () => resolve(String(fr.result || ""));
+					fr.onerror = () => reject(fr.error || new Error("FileReader failed"));
+					fr.readAsDataURL(blob);
+				});
+				if (url) return url;
+			}
+		} catch {
+			// Fall back to synchronous toDataURL below
+		}
+	}
+	return quality !== undefined ? canvas.toDataURL(mimeType, quality) : canvas.toDataURL(mimeType);
+}
+
+// Off-main-thread async variant using canvas.toBlob + FileReader where available
+// (with fallback to toDataURL), keeping the Zotero UI responsive while encoding
+// multi-sheet contact sheets.
+async function composeContactSheetDataUrlAsync(doc, batch, options = {}) {
+	const sheet = drawContactSheet(doc, batch);
+	try {
+		const png = await canvasToDataUrlAsync(doc, sheet, "image/png", undefined, options);
+		if (png.length * 0.75 <= MAX_PNG_BYTES) {
+			return png;
+		}
+		return await canvasToDataUrlAsync(doc, sheet, "image/jpeg", 0.88, options);
 	} finally {
 		sheet.width = 0;
 		sheet.height = 0;
@@ -550,6 +620,8 @@ if (typeof module !== "undefined" && module.exports) {
 		DEFAULT_BATCH_SIZE,
 		DEFAULT_MAX_SHEET_WIDTH,
 		DEFAULT_MAX_SHEET_HEIGHT,
+		MAX_PAGE_CANVAS_PIXELS,
+		computeEffectivePageScale,
 		paddingPtsFor,
 		computeCropBoxPx,
 		planContactSheetBatches,
@@ -559,6 +631,7 @@ if (typeof module !== "undefined" && module.exports) {
 		computeCanvasFingerprint,
 		renderAndCropPageFormulas,
 		composeContactSheetDataUrl,
+		composeContactSheetDataUrlAsync,
 		releaseCrops,
 	};
 }

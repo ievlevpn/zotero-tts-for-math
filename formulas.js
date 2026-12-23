@@ -339,6 +339,7 @@ function collectBlockPageRects(block) {
 	};
 	pushPR(block.anchor?.pageRects);
 	pushPR(block.pageRects);
+	if (raw.length) return unitePageRects(raw);
 	if (Array.isArray(block.content)) {
 		for (const node of block.content) {
 			pushPR(node?.anchor?.pageRects);
@@ -353,7 +354,7 @@ function collectBlockPageRects(block) {
 
 // --- Display equation detection --------------------------------------------
 
-const URL_OR_EMAIL_RE = /https?:\/\/|www\.|doi\.org|\b10\.\d{4,}\/|\S+@\S/i;
+const URL_OR_EMAIL_RE = /https?:\/\/|www\.|doi\.org|\b10\.\d{4,}\/|\S@\S/i;
 
 function countRealProseWords(text) {
 	let count = 0;
@@ -1008,14 +1009,123 @@ function buildLocalContext(text, start, end, radius = 36) {
 
 // --- Full-document formula discovery ---------------------------------------
 
+function yieldMacrotask() {
+	return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas) {
+	const { includeDisplay, includeInline, includeTables, pageFilter, options } = opts;
+	const { block, ref } = leafBlocks[idx];
+
+	if (block.type === "table") {
+		if (!includeTables) return;
+		const rawText = getBlockFullText(block).trim();
+		if (!rawText) return;
+		const pageRects = collectBlockPageRects(block);
+		if (!pageRects.length) return;
+		const primaryPage = pageRects[0][0];
+		if (pageFilter && !pageFilter.has(primaryPage)) return;
+
+		// Grab adjacent table caption (up to 2 blocks away) + any trailing table note/footnote
+		// so the model knows units, bold/asterisk conventions, and does not repeat the caption.
+		const nearbyCaption = [idx - 1, idx + 1, idx - 2, idx + 2]
+			.map((k) => (k >= 0 && k < leafBlocks.length ? leafBlocks[k].block : null))
+			.find((b) => b?.type === "caption");
+		const nextBlock = idx + 1 < leafBlocks.length ? leafBlocks[idx + 1].block : null;
+		const next2Block = idx + 2 < leafBlocks.length ? leafBlocks[idx + 2].block : null;
+		const looksLikeTableNote = (b) => {
+			if (!b) return false;
+			const t = getBlockFullText(b).trim();
+			if (!t || t.length > 180) return false;
+			if (b.type === "note") return true;
+			return b.type === "paragraph" && /^(?:[*†‡§]|notes?\s*:|bold\b|italics?\b|standard\s+errors?\b)/i.test(t);
+		};
+		const noteBlock = looksLikeTableNote(nextBlock) ? nextBlock : (nextBlock?.type === "caption" && looksLikeTableNote(next2Block) ? next2Block : null);
+
+		const ctxParts = [];
+		if (nearbyCaption) ctxParts.push(`Caption: ${getBlockFullText(nearbyCaption).trim().slice(0, 140)}`);
+		if (noteBlock) ctxParts.push(`Note: ${getBlockFullText(noteBlock).trim().slice(0, 100)}`);
+		let context = ctxParts.join(" | ");
+		if (!context) {
+			const prevBlock = idx > 0 ? leafBlocks[idx - 1].block : null;
+			const prevText = prevBlock ? getBlockFullText(prevBlock).trim().slice(-60) : "";
+			const nextText = nextBlock ? getBlockFullText(nextBlock).trim().slice(0, 50) : "";
+			context = [prevText && `…${prevText}`, "[F]", nextText && `${nextText}…`].filter(Boolean).join(" ");
+		}
+
+		const key = makeFormulaKey(ref, 0, rawText.length, rawText);
+		formulas.push({
+			key,
+			kind: "table",
+			pageIndex: primaryPage,
+			blockRef: [...ref],
+			start: 0,
+			end: rawText.length,
+			rawText,
+			pageRects,
+			cropRect: pageRects[0],
+			context,
+		});
+		return;
+	}
+
+	const isDisplay = block.type === "math" || looksLikeMisclassifiedDisplayEquation(block);
+
+	if (isDisplay) {
+		if (!includeDisplay) return;
+		const rawText = getBlockFullText(block).trim();
+		if (!rawText) return;
+		const pageRects = collectBlockPageRects(block);
+		if (!pageRects.length) return;
+		const primaryPage = pageRects[0][0];
+		if (pageFilter && !pageFilter.has(primaryPage)) return;
+
+		// Grab short preceding & following prose context so the AI knows symbol meanings
+		const prevText = idx > 0 ? getBlockFullText(leafBlocks[idx - 1].block).trim().slice(-60) : "";
+		const nextText = idx + 1 < leafBlocks.length ? getBlockFullText(leafBlocks[idx + 1].block).trim().slice(0, 50) : "";
+		const context = [prevText && `…${prevText}`, "[F]", nextText && `${nextText}…`].filter(Boolean).join(" ");
+
+		const key = makeFormulaKey(ref, 0, rawText.length, rawText);
+		formulas.push({
+			key,
+			kind: "display",
+			pageIndex: primaryPage,
+			blockRef: [...ref],
+			start: 0,
+			end: rawText.length,
+			rawText,
+			pageRects,
+			cropRect: pageRects[0],
+			context,
+		});
+		return;
+	}
+
+	if (includeInline && (block.type === "paragraph" || block.type === "list_item" || block.type === "caption")) {
+		// Quick page filter check before scanning inline tokens
+		if (pageFilter) {
+			const bRects = collectBlockPageRects(block);
+			if (bRects.length && !bRects.some((r) => pageFilter.has(r[0]))) return;
+		}
+		const inlineFormulas = detectInlineFormulasInBlock(block, ref, options);
+		for (const f of inlineFormulas) {
+			if (pageFilter && !pageFilter.has(f.pageIndex)) continue;
+			formulas.push(f);
+		}
+	}
+}
+
 // Find all formulas (and optionally tables) in an SDT structure.
 // options: { includeDisplay = true, includeInline = true, includeTables = true, pageFilter = null (Set<number> or null) }
 function extractFormulasFromSDT(structure, options = {}) {
-	const includeDisplay = options.includeDisplay !== false;
-	const includeInline = options.includeInline !== false;
-	const includeTables = options.includeTables !== false;
-	const pageFilter = options.pageFilter || null;
 	if (!structure || !Array.isArray(structure.content)) return [];
+	const opts = {
+		includeDisplay: options.includeDisplay !== false,
+		includeInline: options.includeInline !== false,
+		includeTables: options.includeTables !== false,
+		pageFilter: options.pageFilter || null,
+		options,
+	};
 
 	const leafBlocks = [];
 	walkLeafBlocks(structure.content, (block, ref) => {
@@ -1024,103 +1134,35 @@ function extractFormulasFromSDT(structure, options = {}) {
 
 	const formulas = [];
 	for (let idx = 0; idx < leafBlocks.length; idx++) {
-		const { block, ref } = leafBlocks[idx];
+		extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas);
+	}
 
-		if (block.type === "table") {
-			if (!includeTables) continue;
-			const rawText = getBlockFullText(block).trim();
-			if (!rawText) continue;
-			const pageRects = collectBlockPageRects(block);
-			if (!pageRects.length) continue;
-			const primaryPage = pageRects[0][0];
-			if (pageFilter && !pageFilter.has(primaryPage)) continue;
+	return formulas;
+}
 
-			// Grab adjacent table caption (up to 2 blocks away) + any trailing table note/footnote
-			// so the model knows units, bold/asterisk conventions, and does not repeat the caption.
-			const nearbyCaption = [idx - 1, idx + 1, idx - 2, idx + 2]
-				.map((k) => (k >= 0 && k < leafBlocks.length ? leafBlocks[k].block : null))
-				.find((b) => b?.type === "caption");
-			const nextBlock = idx + 1 < leafBlocks.length ? leafBlocks[idx + 1].block : null;
-			const next2Block = idx + 2 < leafBlocks.length ? leafBlocks[idx + 2].block : null;
-			const looksLikeTableNote = (b) => {
-				if (!b) return false;
-				const t = getBlockFullText(b).trim();
-				if (!t || t.length > 180) return false;
-				if (b.type === "note") return true;
-				return b.type === "paragraph" && /^(?:[*†‡§]|notes?\s*:|bold\b|italics?\b|standard\s+errors?\b)/i.test(t);
-			};
-			const noteBlock = looksLikeTableNote(nextBlock) ? nextBlock : (nextBlock?.type === "caption" && looksLikeTableNote(next2Block) ? next2Block : null);
+// Chunked async variant that yields periodically so large books (100+ pages)
+// never freeze the Zotero UI thread during full-document formula discovery.
+async function extractFormulasFromSDTAsync(structure, options = {}) {
+	if (!structure || !Array.isArray(structure.content)) return [];
+	const yieldEvery = Math.max(16, Number(options.yieldEvery) || 120);
+	const opts = {
+		includeDisplay: options.includeDisplay !== false,
+		includeInline: options.includeInline !== false,
+		includeTables: options.includeTables !== false,
+		pageFilter: options.pageFilter || null,
+		options,
+	};
 
-			const ctxParts = [];
-			if (nearbyCaption) ctxParts.push(`Caption: ${getBlockFullText(nearbyCaption).trim().slice(0, 140)}`);
-			if (noteBlock) ctxParts.push(`Note: ${getBlockFullText(noteBlock).trim().slice(0, 100)}`);
-			let context = ctxParts.join(" | ");
-			if (!context) {
-				const prevBlock = idx > 0 ? leafBlocks[idx - 1].block : null;
-				const prevText = prevBlock ? getBlockFullText(prevBlock).trim().slice(-60) : "";
-				const nextText = nextBlock ? getBlockFullText(nextBlock).trim().slice(0, 50) : "";
-				context = [prevText && `…${prevText}`, "[F]", nextText && `${nextText}…`].filter(Boolean).join(" ");
-			}
+	const leafBlocks = [];
+	walkLeafBlocks(structure.content, (block, ref) => {
+		leafBlocks.push({ block, ref });
+	});
 
-			const key = makeFormulaKey(ref, 0, rawText.length, rawText);
-			formulas.push({
-				key,
-				kind: "table",
-				pageIndex: primaryPage,
-				blockRef: [...ref],
-				start: 0,
-				end: rawText.length,
-				rawText,
-				pageRects,
-				cropRect: pageRects[0],
-				context,
-			});
-			continue;
-		}
-
-		const isDisplay = block.type === "math" || looksLikeMisclassifiedDisplayEquation(block);
-
-		if (isDisplay) {
-			if (!includeDisplay) continue;
-			const rawText = getBlockFullText(block).trim();
-			if (!rawText) continue;
-			const pageRects = collectBlockPageRects(block);
-			if (!pageRects.length) continue;
-			const primaryPage = pageRects[0][0];
-			if (pageFilter && !pageFilter.has(primaryPage)) continue;
-
-			// Grab short preceding & following prose context so the AI knows symbol meanings
-			const prevText = idx > 0 ? getBlockFullText(leafBlocks[idx - 1].block).trim().slice(-60) : "";
-			const nextText = idx + 1 < leafBlocks.length ? getBlockFullText(leafBlocks[idx + 1].block).trim().slice(0, 50) : "";
-			const context = [prevText && `…${prevText}`, "[F]", nextText && `${nextText}…`].filter(Boolean).join(" ");
-
-			const key = makeFormulaKey(ref, 0, rawText.length, rawText);
-			formulas.push({
-				key,
-				kind: "display",
-				pageIndex: primaryPage,
-				blockRef: [...ref],
-				start: 0,
-				end: rawText.length,
-				rawText,
-				pageRects,
-				cropRect: pageRects[0],
-				context,
-			});
-			continue;
-		}
-
-		if (includeInline && (block.type === "paragraph" || block.type === "list_item" || block.type === "caption")) {
-			// Quick page filter check before scanning inline tokens
-			if (pageFilter) {
-				const bRects = collectBlockPageRects(block);
-				if (bRects.length && !bRects.some((r) => pageFilter.has(r[0]))) continue;
-			}
-			const inlineFormulas = detectInlineFormulasInBlock(block, ref, options);
-			for (const f of inlineFormulas) {
-				if (pageFilter && !pageFilter.has(f.pageIndex)) continue;
-				formulas.push(f);
-			}
+	const formulas = [];
+	for (let idx = 0; idx < leafBlocks.length; idx++) {
+		extractFormulasForLeafBlock(leafBlocks, idx, opts, formulas);
+		if ((idx + 1) % yieldEvery === 0 && idx + 1 < leafBlocks.length) {
+			await yieldMacrotask();
 		}
 	}
 
@@ -1212,18 +1254,7 @@ function buildInlineReplacedNodes(block, replacements) {
 	return out;
 }
 
-// Apply cached spoken descriptions (map: formulaKey -> spokenText) onto an SDT
-// structure in-place. Returns a `restore()` function and summary counts.
-// `cloneFn` optionally clones newly created arrays/objects into a target compartment
-// (e.g. Components.utils.cloneInto for Zotero's reader iframe).
-function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options = {}) {
-	const clone = options.clone || ((v) => v);
-	const savedBlocks = [];
-	let displayApplied = 0;
-	let inlineApplied = 0;
-	let tableApplied = 0;
-
-	// Group matched formulas by blockRef
+function groupFormulaDescriptionsByBlock(formulas, descriptionsByKey) {
 	const byBlock = new Map();
 	for (const f of formulas) {
 		if (!Object.prototype.hasOwnProperty.call(descriptionsByKey, f.key)) continue;
@@ -1237,39 +1268,42 @@ function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options 
 		}
 		list.push({ formula: f, spokenText });
 	}
+	return byBlock;
+}
 
-	for (const entries of byBlock.values()) {
-		const ref = entries[0].formula.blockRef;
-		const block = getBlockByRef(structure, ref);
-		if (!block || !Array.isArray(block.content)) continue;
+function applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts) {
+	const ref = entries[0].formula.blockRef;
+	const block = getBlockByRef(structure, ref);
+	if (!block || !Array.isArray(block.content)) return;
 
-		const originalContent = block.content;
-		const wholeBlockEntry = entries.find((e) => e.formula.kind === "display" || e.formula.kind === "table");
+	const originalContent = block.content;
+	const wholeBlockEntry = entries.find((e) => e.formula.kind === "display" || e.formula.kind === "table");
 
-		if (wholeBlockEntry) {
-			const spoken = wholeBlockEntry.spokenText.trim();
-			const pageRects = wholeBlockEntry.formula.pageRects;
-			const newContent = spoken
-				? [{ text: spoken, anchor: { pageRects } }]
-				: [{ text: " ", anchor: { pageRects } }];
-			savedBlocks.push({ block, originalContent });
-			block.content = clone(newContent);
-			if (wholeBlockEntry.formula.kind === "table") tableApplied++;
-			else displayApplied++;
-		} else {
-			const replacements = entries.map((e) => ({
-				start: e.formula.start,
-				end: e.formula.end,
-				spokenText: e.spokenText,
-				pageRects: e.formula.pageRects,
-			}));
-			const newContent = buildInlineReplacedNodes(block, replacements);
-			savedBlocks.push({ block, originalContent });
-			block.content = clone(newContent);
-			inlineApplied += replacements.length;
-		}
+	if (wholeBlockEntry) {
+		const spoken = wholeBlockEntry.spokenText.trim();
+		const pageRects = wholeBlockEntry.formula.pageRects;
+		const newContent = spoken
+			? [{ text: spoken, anchor: { pageRects } }]
+			: [{ text: " ", anchor: { pageRects } }];
+		savedBlocks.push({ block, originalContent });
+		block.content = clone(newContent);
+		if (wholeBlockEntry.formula.kind === "table") counts.tableApplied++;
+		else counts.displayApplied++;
+	} else {
+		const replacements = entries.map((e) => ({
+			start: e.formula.start,
+			end: e.formula.end,
+			spokenText: e.spokenText,
+			pageRects: e.formula.pageRects,
+		}));
+		const newContent = buildInlineReplacedNodes(block, replacements);
+		savedBlocks.push({ block, originalContent });
+		block.content = clone(newContent);
+		counts.inlineApplied += replacements.length;
 	}
+}
 
+function makeOverlayResult(savedBlocks, counts) {
 	function restore() {
 		for (let i = savedBlocks.length - 1; i >= 0; i--) {
 			const { block, originalContent } = savedBlocks[i];
@@ -1283,12 +1317,49 @@ function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options 
 	}
 
 	return {
-		displayApplied,
-		inlineApplied,
-		tableApplied,
-		totalApplied: displayApplied + inlineApplied + tableApplied,
+		displayApplied: counts.displayApplied,
+		inlineApplied: counts.inlineApplied,
+		tableApplied: counts.tableApplied,
+		totalApplied: counts.displayApplied + counts.inlineApplied + counts.tableApplied,
 		restore,
 	};
+}
+
+// Apply cached spoken descriptions (map: formulaKey -> spokenText) onto an SDT
+// structure in-place. Returns a `restore()` function and summary counts.
+// `cloneFn` optionally clones newly created arrays/objects into a target compartment
+// (e.g. Components.utils.cloneInto for Zotero's reader iframe).
+function applyDescriptionsToSDT(structure, formulas, descriptionsByKey, options = {}) {
+	const clone = options.clone || ((v) => v);
+	const savedBlocks = [];
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0 };
+	const byBlock = groupFormulaDescriptionsByBlock(formulas, descriptionsByKey);
+
+	for (const entries of byBlock.values()) {
+		applyBlockDescriptionEntries(structure, entries, clone, savedBlocks, counts);
+	}
+
+	return makeOverlayResult(savedBlocks, counts);
+}
+
+// Chunked async variant that yields periodically while rewriting large books'
+// SDT blocks so applying a full-book cache never stalls the UI thread.
+async function applyDescriptionsToSDTAsync(structure, formulas, descriptionsByKey, options = {}) {
+	const clone = options.clone || ((v) => v);
+	const yieldEvery = Math.max(16, Number(options.yieldEvery) || 120);
+	const savedBlocks = [];
+	const counts = { displayApplied: 0, inlineApplied: 0, tableApplied: 0 };
+	const byBlock = groupFormulaDescriptionsByBlock(formulas, descriptionsByKey);
+	const allEntries = [...byBlock.values()];
+
+	for (let i = 0; i < allEntries.length; i++) {
+		applyBlockDescriptionEntries(structure, allEntries[i], clone, savedBlocks, counts);
+		if ((i + 1) % yieldEvery === 0 && i + 1 < allEntries.length) {
+			await yieldMacrotask();
+		}
+	}
+
+	return makeOverlayResult(savedBlocks, counts);
 }
 
 // Boundary- & context-safe inline replacement used when hot-updating upcoming
@@ -1332,10 +1403,12 @@ if (typeof module !== "undefined" && module.exports) {
 		runDataToPageRects,
 		unitePageRects,
 		extractFormulasFromSDT,
+		extractFormulasFromSDTAsync,
 		detectInlineFormulasInBlock,
 		looksLikeMisclassifiedDisplayEquation,
 		buildInlineReplacedNodes,
 		applyDescriptionsToSDT,
+		applyDescriptionsToSDTAsync,
 		replaceInlineInSegmentText,
 		makeFormulaKey,
 		getBlockFullText,

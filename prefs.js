@@ -368,5 +368,6 @@
 			if (start()) obs.disconnect();
 		});
 		obs.observe(document, { childList: true, subtree: true });
+		window.addEventListener("unload", () => obs.disconnect(), { once: true });
 	}
 }
