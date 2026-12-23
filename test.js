@@ -1752,6 +1752,58 @@ test("supports independent Formula Style and Table Style presets without invalid
 	assert.ok(!customSysNoTbl.includes("Explain the economic intuition of every table."));
 });
 
+test("estimateBatchTokenUsage & formatPreRunEstimate account for cache, local lexicon, inline dedup, tables, and CLI batching", () => {
+	const items = [
+		{ key: "k1", kind: "inline", rawText: "θ", styledText: "θ" },                  // local lexicon (0 tok)
+		{ key: "k2", kind: "inline", rawText: "x_n → x", styledText: "x_n → x" },      // local lexicon (0 tok)
+		{ key: "k3", kind: "inline", rawText: "‖u‖_{L^2}", styledText: "‖u‖_{L^2}" },  // AI unique
+		{ key: "k4", kind: "inline", rawText: "‖u‖_{L^2}", styledText: "‖u‖_{L^2}" },  // deduped against k3
+		{ key: "k5", kind: "display", rawText: "∫ f(x) dx = 1" },                      // AI display
+		{ key: "k6", kind: "table", rawText: "Method Acc Ours 95%" },                  // AI table
+	];
+	const baseOpts = {
+		cfg: { protocol: "openai_chat_compat", stylePreset: "natural", tableStylePreset: "explain", batchSize: 28, useLocalLexicon: true },
+		trySpeakSimpleFormula: lexicon.trySpeakSimpleFormula,
+		buildSystemPrompt: styles.buildSystemPrompt,
+	};
+
+	// 1. Everything already cached -> 0 tokens
+	const allCached = Object.fromEntries(items.map((it) => [it.key, { spokenText: "ok" }]));
+	const estCached = providers.estimateBatchTokenUsage(items, { ...baseOpts, cachedRecords: allCached });
+	assert.equal(estCached.totalTokens, 0);
+	assert.equal(estCached.pendingCount, 0);
+	assert.ok(providers.formatPreRunEstimate(estCached).includes("Already cached"));
+
+	// 2. Only local-lexicon items pending -> 0 tokens
+	const estLocalOnly = providers.estimateBatchTokenUsage(items.slice(0, 2), baseOpts);
+	assert.equal(estLocalOnly.totalTokens, 0);
+	assert.equal(estLocalOnly.localCount, 2);
+	assert.equal(estLocalOnly.calls, 0);
+	assert.ok(providers.formatPreRunEstimate(estLocalOnly).includes("0 tok"));
+	assert.ok(providers.formatPreRunEstimate(estLocalOnly).includes("2 local"));
+
+	// 3. Mixed batch with local + dedup + display + table
+	const estMixed = providers.estimateBatchTokenUsage(items, baseOpts);
+	assert.equal(estMixed.localCount, 2);
+	assert.equal(estMixed.dedupEst, 1);
+	assert.equal(estMixed.uniqueAiCount, 3);
+	assert.equal(estMixed.calls, 1);
+	assert.ok(estMixed.totalTokens > 500 && estMixed.totalTokens < 5000);
+	const formatted = providers.formatPreRunEstimate(estMixed);
+	assert.ok(formatted.includes("3 AI") && formatted.includes("1 dedup") && formatted.includes("2 local"), `Got: ${formatted}`);
+
+	// 4. Force regeneration ignores cache, and CLI groups up to 3 sheets per call
+	const manyDisplays = Array.from({ length: 40 }, (_, i) => ({ key: `d${i}`, kind: "display", rawText: `E_${i}` }));
+	const estHttp = providers.estimateBatchTokenUsage(manyDisplays, { ...baseOpts, force: true, cachedRecords: allCached });
+	const estCli = providers.estimateBatchTokenUsage(manyDisplays, {
+		...baseOpts,
+		cfg: { ...baseOpts.cfg, protocol: "agy_cli" },
+		force: true,
+	});
+	assert.ok(estHttp.sheets >= 3);
+	assert.ok(estCli.calls < estHttp.calls, "CLI 3-sheet bundling should estimate fewer calls than HTTP");
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {

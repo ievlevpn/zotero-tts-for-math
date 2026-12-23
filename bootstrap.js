@@ -1707,7 +1707,7 @@ const POPOVER_CSS = `
 	background: var(--tfm-surface); color: var(--tfm-muted); border-color: var(--tfm-border);
 }
 #tfm-popover .tfm-dot { width: 6px; height: 6px; border-radius: 999px; background: currentColor; }
-#tfm-popover .tfm-field-grid { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; align-items: center; }
+#tfm-popover .tfm-field-grid { display: grid; grid-template-columns: 56px minmax(0, 1fr); gap: 8px; align-items: center; }
 #tfm-popover .tfm-field-label { font-size: 11.5px; font-weight: 500; color: var(--tfm-muted); }
 #tfm-popover .tfm-select-btn {
 	width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1750,7 +1750,20 @@ const POPOVER_CSS = `
 	height: 100%; width: 0%; border-radius: 999px; background: var(--tfm-accent);
 	transition: width 220ms ease;
 }
-#tfm-popover .tfm-action-grid { display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 6px; }
+#tfm-popover .tfm-action-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+#tfm-popover .tfm-range-row {
+	display: flex; align-items: center; gap: 6px; margin-top: 6px;
+}
+#tfm-popover .tfm-range-input {
+	width: 48px; padding: 4px 5px; border-radius: 6px; border: 1px solid var(--tfm-border-strong);
+	background: var(--tfm-surface); color: var(--tfm-fg); font-size: 12px; font-family: inherit;
+	text-align: center; font-variant-numeric: tabular-nums;
+}
+#tfm-popover .tfm-range-input:focus { outline: none; border-color: var(--tfm-accent); }
+#tfm-popover .tfm-est-hint {
+	margin-top: 6px; min-height: 15px; font-size: 11px; color: var(--tfm-muted);
+	font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
 #tfm-popover .tfm-progress-card {
 	border-radius: 8px; padding: 9px 10px; background: var(--tfm-surface);
 	border: 1px solid var(--tfm-border); display: flex; flex-direction: column; gap: 7px;
@@ -2110,21 +2123,18 @@ async function togglePopover(reader, doc, anchorBtn) {
 		regenMenu.style.display = "none";
 		startJob(new Set([getCurrentPageIndex(reader)]), { force: true });
 	});
-	const regenNext5Item = makeMenuItem("Regenerate Pages 1–5", false, (ev) => {
+	const regenRangeItem = makeMenuItem("Regenerate Pages 1–5", false, (ev) => {
 		ev.stopPropagation();
 		regenMenu.style.display = "none";
-		const start = getCurrentPageIndex(reader);
-		const numPages = Number(getPdfApp(reader)?.app?.pdfDocument?.numPages) || (start + 5);
-		const pages = new Set();
-		for (let p = start; p < Math.min(numPages, start + 5); p++) pages.add(p);
-		startJob(pages, { force: true });
+		const pages = getSelectedPageRangeSet();
+		if (pages.size) startJob(pages, { force: true });
 	});
 	const regenAllItem = makeMenuItem("Regenerate Whole PDF", false, (ev) => {
 		ev.stopPropagation();
 		regenMenu.style.display = "none";
 		startJob(null, { force: true });
 	});
-	regenMenu.append(regenPageItem, regenNext5Item, regenAllItem);
+	regenMenu.append(regenPageItem, regenRangeItem, regenAllItem);
 	regenBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
@@ -2138,10 +2148,159 @@ async function togglePopover(reader, doc, anchorBtn) {
 		regenWrap,
 	]);
 	const enhancePageBtn = h(doc, "button", { type: "button", className: "tfm-btn tfm-btn-primary", textContent: "Page 1" });
-	const enhanceNext5Btn = h(doc, "button", { type: "button", className: "tfm-btn", textContent: "Pages 1–5" });
 	const enhanceAllBtn = h(doc, "button", { type: "button", className: "tfm-btn", textContent: "Whole PDF" });
-	const btnGrid = h(doc, "div", { className: "tfm-action-grid" }, [enhancePageBtn, enhanceNext5Btn, enhanceAllBtn]);
-	precacheWrap.append(precacheTopRow, btnGrid);
+	const btnGrid = h(doc, "div", { className: "tfm-action-grid" }, [enhancePageBtn, enhanceAllBtn]);
+
+	let rangeTouchedByUser = false;
+	let lastKnownNumPages = 1;
+	let lastViewState = null;
+	const rangeFromIn = h(doc, "input", {
+		type: "number",
+		min: "1",
+		step: "1",
+		className: "tfm-range-input",
+		"aria-label": "Start page",
+	});
+	const rangeToIn = h(doc, "input", {
+		type: "number",
+		min: "1",
+		step: "1",
+		className: "tfm-range-input",
+		"aria-label": "End page",
+	});
+	const enhanceRangeBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-btn",
+		textContent: "Enhance range",
+		style: { flex: "1", minWidth: "0" },
+	});
+	const rangeRow = h(doc, "div", { className: "tfm-range-row" }, [
+		h(doc, "span", { className: "tfm-muted", textContent: "Pages", style: { fontSize: "11.5px" } }),
+		rangeFromIn,
+		h(doc, "span", { className: "tfm-muted", textContent: "–" }),
+		rangeToIn,
+		enhanceRangeBtn,
+	]);
+	const hoverEstEl = h(doc, "div", {
+		className: "tfm-est-hint",
+		textContent: "Hover a button to preview estimated tokens",
+	});
+	precacheWrap.append(precacheTopRow, btnGrid, rangeRow, hoverEstEl);
+
+	const getSelectedPageRange = () => {
+		const maxP = Math.max(1, lastKnownNumPages);
+		let from = parseInt(rangeFromIn.value, 10);
+		let to = parseInt(rangeToIn.value, 10);
+		if (!Number.isFinite(from) || from < 1) from = 1;
+		if (!Number.isFinite(to) || to < 1) to = from;
+		from = Math.max(1, Math.min(maxP, from));
+		to = Math.max(1, Math.min(maxP, to));
+		if (from > to) [from, to] = [to, from];
+		return { from, to };
+	};
+	const getSelectedPageRangeSet = () => {
+		const { from, to } = getSelectedPageRange();
+		const pages = new Set();
+		for (let p = from - 1; p <= to - 1; p++) pages.add(p);
+		return pages;
+	};
+	const computeEstimateLine = (items, { force = false, skipLocalLexicon = false } = {}) => {
+		if (!lastViewState) return "";
+		const est = mods.estimateBatchTokenUsage(items, {
+			cfg: lastViewState.cfg,
+			cachedRecords: lastViewState.cachedRecords,
+			force,
+			skipLocalLexicon,
+			trySpeakSimpleFormula: mods.trySpeakSimpleFormula,
+			buildSystemPrompt: mods.buildSystemPrompt,
+		});
+		return mods.formatPreRunEstimate(est, mods.formatTokenCount);
+	};
+	const updateHoverPreview = (text) => {
+		hoverEstEl.textContent = text || "Hover a button to preview estimated tokens";
+	};
+	const updateRangeButtonAndHints = () => {
+		if (!lastViewState) return;
+		const { from, to } = getSelectedPageRange();
+		const rangeItems = lastViewState.allFormulas.filter((f) => f.pageIndex >= from - 1 && f.pageIndex <= to - 1);
+		const rangeEst = computeEstimateLine(rangeItems);
+		const rangeRegenEst = computeEstimateLine(rangeItems, { force: true });
+		enhanceRangeBtn.textContent = `Enhance (${rangeItems.length})`;
+		enhanceRangeBtn.title = `Enhance pages ${from}–${to} · ${rangeEst}`;
+		regenRangeItem.textContent = `   Regenerate Pages ${from}–${to} (${rangeItems.length})`;
+		regenRangeItem.title = `Regenerate pages ${from}–${to} · ${rangeRegenEst}`;
+		return { from, to, rangeEst, rangeRegenEst };
+	};
+	const bindHoverEstimate = (el, getText) => {
+		const show = () => {
+			const msg = getText();
+			if (msg) {
+				el.title = msg;
+				updateHoverPreview(msg);
+			}
+		};
+		const clear = () => updateHoverPreview("");
+		el.addEventListener("mouseenter", show);
+		el.addEventListener("focus", show);
+		el.addEventListener("mouseleave", clear);
+		el.addEventListener("blur", clear);
+	};
+	const onRangeInputEdited = () => {
+		rangeTouchedByUser = true;
+		const info = updateRangeButtonAndHints();
+		if (info) updateHoverPreview(`Pages ${info.from}–${info.to}: ${info.rangeEst}`);
+	};
+	rangeFromIn.addEventListener("input", onRangeInputEdited);
+	rangeToIn.addEventListener("input", onRangeInputEdited);
+	rangeFromIn.addEventListener("change", () => {
+		const { from, to } = getSelectedPageRange();
+		rangeFromIn.value = String(from);
+		rangeToIn.value = String(to);
+		onRangeInputEdited();
+	});
+	rangeToIn.addEventListener("change", () => {
+		const { from, to } = getSelectedPageRange();
+		rangeFromIn.value = String(from);
+		rangeToIn.value = String(to);
+		onRangeInputEdited();
+	});
+	const onRangeKeyDown = (ev) => {
+		if (ev.key === "Enter") {
+			ev.preventDefault();
+			const pages = getSelectedPageRangeSet();
+			if (pages.size) startJob(pages);
+		}
+	};
+	rangeFromIn.addEventListener("keydown", onRangeKeyDown);
+	rangeToIn.addEventListener("keydown", onRangeKeyDown);
+	bindHoverEstimate(enhancePageBtn, () => {
+		if (!lastViewState) return "";
+		const est = computeEstimateLine(lastViewState.pageFormulas);
+		return `Page ${lastViewState.curPage + 1}: ${est}`;
+	});
+	bindHoverEstimate(enhanceRangeBtn, () => {
+		const info = updateRangeButtonAndHints();
+		return info ? `Pages ${info.from}–${info.to}: ${info.rangeEst}` : "";
+	});
+	bindHoverEstimate(enhanceAllBtn, () => {
+		if (!lastViewState) return "";
+		const est = computeEstimateLine(lastViewState.allFormulas);
+		return `Whole PDF (${lastViewState.allFormulas.length}): ${est}`;
+	});
+	bindHoverEstimate(regenPageItem, () => {
+		if (!lastViewState) return "";
+		const est = computeEstimateLine(lastViewState.pageFormulas, { force: true });
+		return `Regenerate Page ${lastViewState.curPage + 1}: ${est}`;
+	});
+	bindHoverEstimate(regenRangeItem, () => {
+		const info = updateRangeButtonAndHints();
+		return info ? `Regenerate Pages ${info.from}–${info.to}: ${info.rangeRegenEst}` : "";
+	});
+	bindHoverEstimate(regenAllItem, () => {
+		if (!lastViewState) return "";
+		const est = computeEstimateLine(lastViewState.allFormulas, { force: true });
+		return `Regenerate Whole PDF: ${est}`;
+	});
 
 	const progressWrap = h(doc, "div", { className: "tfm-progress-card", style: { display: "none" } });
 	const progressTitleEl = h(doc, "div", { style: { fontSize: "12px", fontWeight: "600" }, textContent: "Preparing…" });
@@ -2323,12 +2482,30 @@ async function togglePopover(reader, doc, anchorBtn) {
 			summaryPctEl.textContent = allFormulas.length ? `${pct}%` : "";
 			coverageFill.style.width = `${pct}%`;
 
+			lastKnownNumPages = numPages;
+			rangeFromIn.max = String(numPages);
+			rangeToIn.max = String(numPages);
+			if (!rangeTouchedByUser || !rangeFromIn.value || !rangeToIn.value) {
+				rangeFromIn.value = String(curPage + 1);
+				rangeToIn.value = String(end5);
+			}
+			lastViewState = { cfg, allFormulas, pageFormulas, cachedRecords, curPage, numPages };
+
+			const pageEst = computeEstimateLine(pageFormulas);
+			const allEst = computeEstimateLine(allFormulas);
+			const pageRegenEst = computeEstimateLine(pageFormulas, { force: true });
+			const allRegenEst = computeEstimateLine(allFormulas, { force: true });
+
 			enhancePageBtn.textContent = `Page ${curPage + 1} (${pageFormulas.length})`;
-			enhanceNext5Btn.textContent = `Pages ${curPage + 1}–${end5}`;
-			enhanceAllBtn.title = `Batch-process all ${allFormulas.length} items across ${mathPages.size} pages`;
+			enhancePageBtn.title = `Page ${curPage + 1}: ${pageEst}`;
+			enhanceAllBtn.textContent = `Whole PDF (${allFormulas.length})`;
+			enhanceAllBtn.title = `Whole PDF (${allFormulas.length} items across ${mathPages.size} pp): ${allEst}`;
 			regenWrap.style.display = cachedCount > 0 ? "block" : "none";
 			regenPageItem.textContent = `   Regenerate Page ${curPage + 1} (${pageFormulas.length})`;
-			regenNext5Item.textContent = `   Regenerate Pages ${curPage + 1}–${end5}`;
+			regenPageItem.title = `Regenerate Page ${curPage + 1}: ${pageRegenEst}`;
+			regenAllItem.textContent = `   Regenerate Whole PDF (${allFormulas.length})`;
+			regenAllItem.title = `Regenerate Whole PDF: ${allRegenEst}`;
+			updateRangeButtonAndHints();
 			previewTitleEl.textContent = `Page ${curPage + 1} preview`;
 
 			onPillBtn.dataset.on = String(!!cfg.enabled);
@@ -2366,11 +2543,12 @@ async function togglePopover(reader, doc, anchorBtn) {
 					style: { flex: "1", minWidth: "0", fontSize: "11px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
 				}, [badge, f.rawText]);
 
+				const singleRegenEst = computeEstimateLine([f], { force: true, skipLocalLexicon: true });
 				const regenItemBtn = h(doc, "button", {
 					type: "button",
 					className: "tfm-icon-btn",
 					textContent: "↻",
-					title: `Regenerate this item with ${cfg.providerLabel}`,
+					title: `Regenerate this item with ${cfg.providerLabel} · ${singleRegenEst}`,
 					onClick: (ev) => {
 						ev.stopPropagation();
 						startJob(new Set([f.pageIndex]), {
@@ -2380,6 +2558,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 						});
 					},
 				});
+				bindHoverEstimate(regenItemBtn, () => `Regenerate item: ${singleRegenEst}`);
 				const cardTop = h(doc, "div", {
 					style: { display: "flex", alignItems: "center", gap: "4px", minWidth: "0" },
 				}, [rawTextSpan, regenItemBtn]);
@@ -2494,6 +2673,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		progressWrap.style.display = isRunning ? "flex" : "none";
 		modelBtn.disabled = isRunning;
 		styleBtn.disabled = isRunning;
+		tableStyleBtn.disabled = isRunning;
 		cancelBtn.disabled = false;
 		if (isRunning) statusNoteEl.style.display = "none";
 	}
@@ -2592,12 +2772,12 @@ async function togglePopover(reader, doc, anchorBtn) {
 
 	enhanceAllBtn.addEventListener("click", () => startJob(null));
 	enhancePageBtn.addEventListener("click", () => startJob(new Set([getCurrentPageIndex(reader)])));
-	enhanceNext5Btn.addEventListener("click", () => {
-		const start = getCurrentPageIndex(reader);
-		const numPages = Number(getPdfApp(reader)?.app?.pdfDocument?.numPages) || (start + 5);
-		const pages = new Set();
-		for (let p = start; p < Math.min(numPages, start + 5); p++) pages.add(p);
-		startJob(pages);
+	enhanceRangeBtn.addEventListener("click", () => {
+		const { from, to } = getSelectedPageRange();
+		rangeFromIn.value = String(from);
+		rangeToIn.value = String(to);
+		const pages = getSelectedPageRangeSet();
+		if (pages.size) startJob(pages);
 	});
 	cancelBtn.addEventListener("click", () => {
 		const job = activeJobs.get(reader);

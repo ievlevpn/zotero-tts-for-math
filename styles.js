@@ -11,7 +11,7 @@ const STYLE_PRESETS = {
 			"Speak formulas naturally for TTS like a mathematician in a seminar.",
 			"Long display equations: add short pauses (commas or '...') ONLY at major seams (after 'equals', between big factors, before integrals/sums/quantifiers), never inside a term.",
 			"Context disambiguation: state case/font ONLY when colliding nearby ('capital Gamma' vs 'gamma', 'calligraphic A'); read bold by role ('vector x', 'matrix A'); resolve parens/bars/stars from context.",
-			"TTS phonetics: 'ksee' (xi), 'fie' (phi), 'sigh' (psi), 'mew' (mu), 'kai' (chi), 'ayta' (eta), 'row' (rho), 'little ell' (script l), 'Lee' (Lie); space 'd x'/'d t'; comma after bare 'a' before a word ('a,').",
+			"TTS phonetics: 'ksee' (xi), 'fie' (phi), 'sigh' (psi), 'mew' (mu), 'kai' (chi), 'row' (rho), 'little ell' (script l), 'Lee' (Lie); space 'd x'/'d t'; comma after bare 'a' before a word ('a,').",
 			"Strict fidelity: no added commentary, never drop quantifiers, negations, bounds, or indices."
 		].join("\n"),
 	},

@@ -586,6 +586,166 @@ function estimateFallbackUsage(systemPrompt, userPrompt, imageCount, responseTex
 	};
 }
 
+// Pre-run token estimator for popover hover previews (Page / Custom Range / Whole PDF / Regenerate).
+// Runs the 0-token local lexicon check and approximates inline cross-page dedup + 1024px sheet packing.
+function estimateBatchTokenUsage(items, options = {}) {
+	const list = Array.isArray(items) ? items : [];
+	const cfg = options.cfg || {};
+	const force = !!options.force;
+	const skipLocalLexicon = !!options.skipLocalLexicon;
+	const cachedRecords = (!force && options.cachedRecords && typeof options.cachedRecords === "object")
+		? options.cachedRecords
+		: {};
+	const trySpeak = typeof options.trySpeakSimpleFormula === "function" ? options.trySpeakSimpleFormula : null;
+	const buildSys = typeof options.buildSystemPrompt === "function" ? options.buildSystemPrompt : null;
+
+	const pending = [];
+	let alreadyCached = 0;
+	const cachedInlineRaw = new Set();
+	for (const f of list) {
+		if (!f) continue;
+		if (!force && Object.prototype.hasOwnProperty.call(cachedRecords, f.key)) {
+			alreadyCached++;
+			if (f.kind === "inline" && f.rawText) cachedInlineRaw.add(String(f.rawText).trim());
+		} else {
+			pending.push(f);
+		}
+	}
+
+	if (!pending.length) {
+		return {
+			totalItems: list.length,
+			alreadyCached,
+			pendingCount: 0,
+			localCount: 0,
+			aiCount: 0,
+			uniqueAiCount: 0,
+			dedupEst: 0,
+			sheets: 0,
+			calls: 0,
+			inputTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+		};
+	}
+
+	let localCount = 0;
+	const aiCandidates = [];
+	for (const f of pending) {
+		if (!skipLocalLexicon && trySpeak && trySpeak(f, cfg)) {
+			localCount++;
+		} else {
+			aiCandidates.push(f);
+		}
+	}
+
+	if (!aiCandidates.length) {
+		return {
+			totalItems: list.length,
+			alreadyCached,
+			pendingCount: pending.length,
+			localCount,
+			aiCount: 0,
+			uniqueAiCount: 0,
+			dedupEst: 0,
+			sheets: 0,
+			calls: 0,
+			inputTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+		};
+	}
+
+	let inlineUnique = 0;
+	let displayCount = 0;
+	let tableCount = 0;
+	let dedupEst = 0;
+	const seenInlineRaw = new Set(force ? [] : cachedInlineRaw);
+	for (const f of aiCandidates) {
+		if (f.kind === "table") {
+			tableCount++;
+		} else if (f.kind === "display") {
+			displayCount++;
+		} else {
+			const raw = String(f.rawText || "").trim();
+			if (raw && raw.length <= 40 && seenInlineRaw.has(raw)) {
+				dedupEst++;
+			} else {
+				if (raw && raw.length <= 40) seenInlineRaw.add(raw);
+				inlineUnique++;
+			}
+		}
+	}
+
+	const uniqueAiCount = inlineUnique + displayCount + tableCount;
+	if (!uniqueAiCount) {
+		return {
+			totalItems: list.length,
+			alreadyCached,
+			pendingCount: pending.length,
+			localCount,
+			aiCount: aiCandidates.length,
+			uniqueAiCount: 0,
+			dedupEst,
+			sheets: 0,
+			calls: 0,
+			inputTokens: 0,
+			outputTokens: 0,
+			totalTokens: 0,
+		};
+	}
+
+	const batchSize = Math.max(4, Math.min(48, Number(cfg.batchSize) || 28));
+	const effectiveSlots = inlineUnique + displayCount * 2.5 + tableCount * 6;
+	const sheets = Math.max(1, Math.ceil(Math.max(effectiveSlots, uniqueAiCount) / batchSize));
+	const sheetsPerCall = isCliProtocol(cfg.protocol) ? 3 : 1;
+	const calls = Math.max(1, Math.ceil(sheets / sheetsPerCall));
+
+	const hasTables = tableCount > 0;
+	const sysLen = buildSys ? buildSys(cfg, { hasTables }).length : (hasTables ? 1300 : 850);
+	const sysTokens = Math.ceil(sysLen / 4);
+	const userTokens = Math.ceil(uniqueAiCount * 16 + calls * 18);
+	const imgTokens = sheets * 750;
+	const inputTokens = calls * sysTokens + userTokens + imgTokens;
+	const outputTokens = inlineUnique * 14 + displayCount * 42 + tableCount * 95;
+	const totalTokens = inputTokens + outputTokens;
+
+	return {
+		totalItems: list.length,
+		alreadyCached,
+		pendingCount: pending.length,
+		localCount,
+		aiCount: aiCandidates.length,
+		uniqueAiCount,
+		dedupEst,
+		sheets,
+		calls,
+		inputTokens,
+		outputTokens,
+		totalTokens,
+	};
+}
+
+function formatPreRunEstimate(est, formatTok = null) {
+	if (!est) return "";
+	const fmt = typeof formatTok === "function"
+		? formatTok
+		: (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(Math.round(n)));
+	if (est.totalItems === 0) return "No formulas or tables in selection";
+	if (est.pendingCount === 0) return `Already cached (${est.totalItems} item${est.totalItems === 1 ? "" : "s"}) · 0 tok`;
+	if (est.calls === 0) {
+		const parts = [];
+		if (est.localCount) parts.push(`${est.localCount} local`);
+		if (est.dedupEst) parts.push(`${est.dedupEst} reused`);
+		return `Est. 0 tok · ${parts.join(", ") || "free"}`;
+	}
+	const detail = [`${est.uniqueAiCount} AI`];
+	if (est.dedupEst > 0) detail.push(`${est.dedupEst} dedup`);
+	if (est.localCount > 0) detail.push(`${est.localCount} local`);
+	const callWord = est.calls === 1 ? "call" : "calls";
+	return `Est. ~${fmt(est.totalTokens)} tok · ${est.calls} ${callWord} (${detail.join(", ")})`;
+}
+
 function collectImageUrls(params) {
 	if (Array.isArray(params.imageDataUrls) && params.imageDataUrls.length) {
 		return params.imageDataUrls.filter(Boolean);
@@ -1465,6 +1625,9 @@ if (typeof module !== "undefined" && module.exports) {
 		parseAgyCliJson,
 		parseGeminiCliJson,
 		extractHttpUsage,
+		estimateFallbackUsage,
+		estimateBatchTokenUsage,
+		formatPreRunEstimate,
 		emptyUsage,
 		resolveChatEndpoint,
 		resolveModelsEndpoint,
