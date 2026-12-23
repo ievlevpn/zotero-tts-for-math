@@ -55,6 +55,13 @@ const PREF_DEFAULTS = {
 	concurrency: 3,
 	prefetchPages: 2,
 	cropScale: 1.65,
+	slowdownDisplay: false,
+	slowdownInlineHeavy: false,
+	slowdownTables: false,
+	slowdownFigures: false,
+	slowdownMode: "relative",
+	slowdownFactor: 0.75,
+	slowdownMaxSpeed: 1.25,
 };
 
 let running = false;
@@ -68,6 +75,9 @@ let onRenderToolbar = null;
 const protoPatches = []; // { proto, name, original }
 // Per-internalReader active SDT overlay restore handles
 const activeOverlays = new WeakMap();
+// Per-internalReader precomputed slowdown lookup index (pageIndex -> topBlock -> targets)
+const readerSlowdownIndex = new WeakMap();
+const speedSyncInProgress = new WeakSet();
 // Per-sdt.structure cached formula discovery (keyed by `${includeDisplay}:${includeInline}:${includeTables}`)
 // so checking cache coverage on a 164-page book is instant and never disturbs an active overlay.
 const extractedFormulaCache = new WeakMap();
@@ -233,6 +243,15 @@ function getConfig() {
 		concurrency: Math.max(1, Math.min(6, Number(getPref("concurrency")) || PREF_DEFAULTS.concurrency)),
 		prefetchPages: Math.max(0, Math.min(5, Number(getPref("prefetchPages")) ?? PREF_DEFAULTS.prefetchPages)),
 		cropScale: Math.max(1.25, Math.min(3.5, Number(getPref("cropScale")) || PREF_DEFAULTS.cropScale)),
+		slowdownDisplay: getPref("slowdownDisplay") === true,
+		slowdownInlineHeavy: getPref("slowdownInlineHeavy") === true,
+		slowdownTables: getPref("slowdownTables") === true,
+		slowdownFigures: getPref("slowdownFigures") === true,
+		slowdownMode: ["relative", "capped", "both"].includes(String(getPref("slowdownMode") || ""))
+			? String(getPref("slowdownMode"))
+			: PREF_DEFAULTS.slowdownMode,
+		slowdownFactor: Math.max(0.4, Math.min(1.0, Number(getPref("slowdownFactor")) || PREF_DEFAULTS.slowdownFactor)),
+		slowdownMaxSpeed: Math.max(0.5, Math.min(3.0, Number(getPref("slowdownMaxSpeed")) || PREF_DEFAULTS.slowdownMaxSpeed)),
 	};
 }
 
@@ -588,6 +607,7 @@ function getStartPageForReadAloud(reader, internal) {
 // --- Overlay lifecycle on SDT ----------------------------------------------
 
 function restoreOverlay(internal) {
+	readerSlowdownIndex.delete(internal);
 	const handle = activeOverlays.get(internal);
 	if (!handle) return;
 	activeOverlays.delete(internal);
@@ -743,6 +763,7 @@ async function applyOverlayForReader(reader, internal, sdt) {
 
 	// Guard against concurrent overlay races across awaits
 	restoreOverlay(internal);
+	readerSlowdownIndex.set(internal, mods.buildSlowdownIndex(formulas, descriptions));
 	const findProseFixes = mods.shouldUseEnglishLexicon(cfg) ? mods.findProsePronunciationFixes : null;
 	const result = await mods.applyDescriptionsToSDTAsync(structure, formulas, descriptions, {
 		clone: (val) => cloneIntoReader(val, reader),
@@ -916,6 +937,10 @@ async function enhanceReaderFormulas(reader, options = {}) {
 			}
 			list.push(f);
 		}
+		try {
+			const slowIdx = readerSlowdownIndex.get(internal);
+			if (slowIdx) mods.updateSlowdownIndex(slowIdx, entries);
+		} catch {}
 		try {
 			const manager = waive(internal._readAloudManager);
 			if (manager?.active) {
@@ -1485,6 +1510,59 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 	})();
 }
 
+// Synchronously apply per-segment playback slowdown on the active Read Aloud /
+// OpenReader controller without mutating `mgr._speed` (user's saved reading speed).
+function syncReadAloudSegmentSpeed(internal, mgr) {
+	if (!internal || !mgr?.active || speedSyncInProgress.has(internal)) return;
+	const ctrl = waive(mgr._controller);
+	if (!ctrl) return;
+	const baseSpeed = Number(mgr._speed);
+	if (!Number.isFinite(baseSpeed) || baseSpeed <= 0) return;
+
+	speedSyncInProgress.add(internal);
+	try {
+		const cfg = getConfig();
+		const slowdownIndex = readerSlowdownIndex.get(internal);
+		const curCtrlSpeed = Number(ctrl.speed);
+
+		if (!mods.hasAnySlowdownEnabled(cfg) || !slowdownIndex) {
+			if (Number.isFinite(curCtrlSpeed) && Math.abs(curCtrlSpeed - baseSpeed) > 1e-3) {
+				ctrl.speed = baseSpeed;
+			}
+			return;
+		}
+
+		const activeSeg = waive(mgr.activeSegment);
+		if (activeSeg) {
+			const kind = mods.classifySegmentForSlowdown(activeSeg, slowdownIndex, cfg, { waive });
+			const targetSpeed = mods.computeEffectivePlaybackSpeed(baseSpeed, kind, cfg);
+			if (!Number.isFinite(curCtrlSpeed) || Math.abs(curCtrlSpeed - targetSpeed) > 1e-3) {
+				ctrl.speed = targetSpeed;
+			}
+			return;
+		}
+
+		// Local BrowserReadAloudController pre-set between utterances so the next
+		// SpeechSynthesisUtterance starts at the target speed without cancelling.
+		if (Object.prototype.hasOwnProperty.call(ctrl, "_currentUtterance")) {
+			const segs = waive(mgr.segments);
+			const pos = Number(ctrl._position ?? ctrl.position);
+			if (segs && Number.isInteger(pos)) {
+				const peekIdx = ctrl._segmentStartTime === null ? pos : pos + 1;
+				const nextSeg = waive(segs[peekIdx]);
+				if (nextSeg) {
+					const nextKind = mods.classifySegmentForSlowdown(nextSeg, slowdownIndex, cfg, { waive });
+					ctrl._speed = mods.computeEffectivePlaybackSpeed(baseSpeed, nextKind, cfg);
+				}
+			}
+		}
+	} catch (e) {
+		Zotero.debug(`TTS for Math: syncReadAloudSegmentSpeed - ${e}`);
+	} finally {
+		speedSyncInProgress.delete(internal);
+	}
+}
+
 // --- Read Aloud Prototype Hooks (OpenReader + Native Compatible) -----------
 
 function attachReadAloudHooks(reader) {
@@ -1587,7 +1665,7 @@ function attachReadAloudHooks(reader) {
 		});
 	}
 
-	// Observe active segment transitions to trigger JIT page-ahead prefetch
+	// Observe active segment transitions to sync per-segment slowdown and JIT prefetch
 	const stateProto = ownerProtoOf(internal, "_onReadAloudEngineStateChanged");
 	if (stateProto) {
 		shadowMethod(stateProto, "_onReadAloudEngineStateChanged", (original) => function (...args) {
@@ -1596,6 +1674,9 @@ function attachReadAloudHooks(reader) {
 				if (running) {
 					const self = waive(this);
 					const mgr = waive(self._readAloudManager);
+					if (mgr?.active) {
+						syncReadAloudSegmentSpeed(self, mgr);
+					}
 					const activeSeg = waive(mgr?.activeSegment);
 					const pageIdx = waive(activeSeg?.sourcePosition)?.pageIndex;
 					if (mgr?.active && Number.isInteger(pageIdx)) {
@@ -2978,10 +3059,27 @@ async function togglePopover(reader, doc, anchorBtn) {
 	await refreshView();
 }
 
+function removeToolbarElementsFromDoc(doc) {
+	if (!doc || isDead(doc)) return;
+	try {
+		for (const btn of [...doc.querySelectorAll(".tfm-toolbar-btn")]) {
+			const parent = btn.parentElement;
+			btn.remove();
+			if (parent && parent.classList?.contains("section") && (parent.dataset?.tfmSection === "true" || parent.childElementCount === 0)) {
+				parent.remove();
+			}
+		}
+		doc.getElementById("tfm-popover")?.remove();
+		doc.getElementById(POPOVER_STYLE_ID)?.remove();
+	} catch {}
+}
+
 function addToolbarButton(reader, doc, append) {
 	if (reader.type !== "pdf") return;
 	ensureReadAloudHooks(reader);
 	hookReaderUnload(reader, doc?.defaultView || reader?._iframeWindow);
+	// Clean up any stale button/popover left behind by an earlier plugin version
+	removeToolbarElementsFromDoc(doc);
 
 	const btn = h(doc, "button", {
 		className: "toolbar-button tfm-toolbar-btn",
@@ -3037,8 +3135,48 @@ function addToolbarButton(reader, doc, append) {
 	});
 
 	append(btn);
-	readerUI.set(reader, { btn, dot, busy: false });
+	readerUI.set(reader, { btn, dot, doc, busy: false });
 	updateToolbarBadge(reader);
+}
+
+function getReaderToolbarDocument(reader) {
+	const candidates = [
+		reader?._iframeWindow?.document,
+		waive(reader?._internalReader)?._iframeWindow?.document,
+	];
+	for (const doc of candidates) {
+		if (doc && !isDead(doc)) return doc;
+	}
+	return null;
+}
+
+// Mount the toolbar button into an already-open PDF reader tab (Zotero's
+// `renderToolbar` event only fires when a reader tab mounts, not on hot update).
+function injectToolbarButtonIntoOpenReader(reader, retry = true) {
+	if (!running || !reader || reader.type !== "pdf") return false;
+	const existing = readerUI.get(reader);
+	if (existing?.btn && !isDead(existing.btn) && existing.btn.isConnected) return true;
+
+	const doc = getReaderToolbarDocument(reader);
+	const container = doc?.querySelector(".toolbar .end > .custom-sections")
+		|| doc?.querySelector(".toolbar .custom-sections");
+	if (doc && container && !isDead(container)) {
+		addToolbarButton(reader, doc, (...nodes) => {
+			const section = doc.createElementNS(XHTML_NS, "div");
+			section.className = "section";
+			section.dataset.tfmSection = "true";
+			section.append(...nodes);
+			container.append(section);
+		});
+		return true;
+	}
+
+	if (retry && reader?._initPromise && typeof reader._initPromise.then === "function") {
+		reader._initPromise.then(() => {
+			if (running) injectToolbarButtonIntoOpenReader(reader, false);
+		}, () => {});
+	}
+	return false;
 }
 
 // --- Plugin Lifecycle ------------------------------------------------------
@@ -3080,7 +3218,15 @@ function loadModules(rootURI) {
 			atob: pickGlobal("atob"),
 			URL: pickGlobal("URL"),
 		};
-		Services.scriptloader.loadSubScript(rootURI + file, subScope);
+		if (typeof Services.scriptloader.loadSubScriptWithOptions === "function") {
+			Services.scriptloader.loadSubScriptWithOptions(rootURI + file, {
+				target: subScope,
+				ignoreCache: true,
+				allowUnsafeURL: true,
+			});
+		} else {
+			Services.scriptloader.loadSubScript(rootURI + file, subScope);
+		}
 		Object.assign(merged, subScope.module.exports);
 	}
 	return merged;
@@ -3161,11 +3307,30 @@ async function startup({ id, version, rootURI }) {
 	};
 	Zotero.Reader.registerEventListener("renderToolbar", onRenderToolbar, id);
 
-	// Attach hooks to any PDF reader tabs already open when plugin starts
+	// Attach hooks & toolbar buttons to any PDF reader tabs already open when
+	// the plugin starts or updates in place (no need to close/reopen tabs).
 	for (const reader of Zotero.Reader._readers || []) {
-		if (reader?.type === "pdf") {
-			ensureReadAloudHooks(reader);
-		}
+		if (reader?.type !== "pdf") continue;
+		ensureReadAloudHooks(reader);
+		injectToolbarButtonIntoOpenReader(reader);
+		// If Read Aloud is already active on an open tab during an update, warm
+		// the slowdown index so per-segment speed adjustment works right away.
+		try {
+			const intr = waive(reader?._internalReader);
+			if (intr && waive(intr._readAloudManager)?.active) {
+				(async () => {
+					const sdt = waive(await intr._loadSDT());
+					if (!running || !sdt?.structure) return;
+					const cfg = getConfig();
+					const formulas = await getCachedFormulasForSDT(intr, sdt, cfg);
+					const docKey = await getDocKey(reader);
+					const descs = formulas.length
+						? await loadCachedEntriesForItems(docKey, formulas, resolveStylesForConfig(cfg))
+						: {};
+					if (running) readerSlowdownIndex.set(intr, mods.buildSlowdownIndex(formulas, descs));
+				})().catch(() => {});
+			}
+		} catch {}
 	}
 }
 
@@ -3185,7 +3350,21 @@ function shutdown({ id }) {
 			try { job.abortController.abort(); } catch {}
 		}
 		const intr = waive(reader?._internalReader);
-		if (intr) restoreOverlay(intr);
+		if (intr) {
+			// Restore base reading speed if a segment was slowed down mid-playback
+			try {
+				const mgr = waive(intr._readAloudManager);
+				const ctrl = waive(mgr?._controller);
+				const baseSpeed = Number(mgr?._speed);
+				if (ctrl && Number.isFinite(baseSpeed) && baseSpeed > 0 && Math.abs(Number(ctrl.speed) - baseSpeed) > 1e-3) {
+					ctrl.speed = baseSpeed;
+				}
+			} catch {}
+			restoreOverlay(intr);
+		}
+		const ui = readerUI.get(reader);
+		removeToolbarElementsFromDoc(ui?.doc || getReaderToolbarDocument(reader));
+		readerUI.delete(reader);
 	}
 
 	restoreAllShadows();

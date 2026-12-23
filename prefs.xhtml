@@ -120,6 +120,31 @@
 	</groupbox>
 
 	<groupbox>
+		<html:h2>Playback Slowdown</html:h2>
+		<html:p class="tfm-hint">Temporarily lower Read Aloud / OpenReader speed on selected segments without changing your saved reading speed.</html:p>
+
+		<html:div class="tfm-sublabel">Slow down for</html:div>
+		<html:div class="tfm-checks">
+			<html:label class="tfm-check"><html:input id="tfm-slowdown-display" type="checkbox"/> Display equations</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-slowdown-inline-heavy" type="checkbox"/> Formula-heavy sentences (nontrivial or multiple inline formulas)</html:label>
+			<html:label class="tfm-check"><html:input id="tfm-slowdown-tables" type="checkbox"/> Tables</html:label>
+			<html:label id="tfm-slowdown-figures-row" class="tfm-check"><html:input id="tfm-slowdown-figures" type="checkbox"/> Figures &amp; images</html:label>
+		</html:div>
+
+		<html:div id="tfm-slowdown-speed-wrap" class="tfm-grid" style="margin-top: 10px;">
+			<html:label for="tfm-slowdown-mode">Formula speed</html:label>
+			<menulist id="tfm-slowdown-mode" native="true"><menupopup/></menulist>
+
+			<html:label id="tfm-slowdown-factor-label" for="tfm-slowdown-factor">Relative speed factor</html:label>
+			<html:input id="tfm-slowdown-factor" type="number" min="0.4" max="1.0" step="0.05"/>
+
+			<html:label id="tfm-slowdown-cap-label" for="tfm-slowdown-cap">Maximum speed (×)</html:label>
+			<html:input id="tfm-slowdown-cap" type="number" min="0.5" max="3.0" step="0.05"/>
+		</html:div>
+		<html:p id="tfm-slowdown-hint" class="tfm-hint"></html:p>
+	</groupbox>
+
+	<groupbox>
 		<html:h2>Cache &amp; Token Usage</html:h2>
 		<html:p id="tfm-cache-stats" class="tfm-hint">Loading cache statistics…</html:p>
 		<html:p id="tfm-token-stats" class="tfm-hint"></html:p>

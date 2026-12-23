@@ -1949,6 +1949,82 @@ test("hotUpdateSegmentsList streams batches live without touching active playbac
 	assert.equal(segsUnstarted[0].text, "Active sentence with alpha.");
 });
 
+test("playback slowdown classifies display, table, figure, and formula-heavy sentences and computes relative/capped/both speeds", () => {
+	const mkSeg = (pageIndex, posStart, text) => ({
+		sourcePosition: { pageIndex },
+		position: { start: posStart },
+		text,
+	});
+	const items = [
+		{ key: "d1", kind: "display", pageIndex: 0, blockRef: [1], rawText: "∫ f(x) dx = 1" },
+		{ key: "t1", kind: "table", pageIndex: 0, blockRef: [2], rawText: "A 1 B 2" },
+		{ key: "g1", kind: "image", pageIndex: 0, blockRef: [3], rawText: "[Figure]" },
+		{ key: "i_simple", kind: "inline", pageIndex: 0, blockRef: [4], rawText: "x", styledText: "x" },
+		{ key: "i_heavy", kind: "inline", pageIndex: 0, blockRef: [4], rawText: "g = (g^1, ..., g^k)", styledText: "g = (g^1, ..., g^k)" },
+		{ key: "i_m1", kind: "inline", pageIndex: 0, blockRef: [5], rawText: "α", styledText: "α" },
+		{ key: "i_m2", kind: "inline", pageIndex: 0, blockRef: [5], rawText: "β", styledText: "β" },
+		{ key: "i_m3", kind: "inline", pageIndex: 0, blockRef: [5], rawText: "γ", styledText: "γ" },
+	];
+	const descs = {
+		i_simple: "ex",
+		i_heavy: "gee equals the tuple gee one through gee kay",
+		i_m1: "alpha",
+		i_m2: "beta",
+		i_m3: "gamma",
+	};
+	const idx = formulas.buildSlowdownIndex(items, descs);
+
+	const allOn = {
+		enabled: true,
+		includeImages: true,
+		slowdownDisplay: true,
+		slowdownInlineHeavy: true,
+		slowdownTables: true,
+		slowdownFigures: true,
+	};
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(0, [1, 0], "the integral of f"), idx, allOn), "display");
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(0, [2, 0], "The table compares"), idx, allOn), "table");
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(0, [3, 0], "The plot shows"), idx, allOn), "image");
+	// Figure slowdown must stay off when includeImages is off
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(0, [3, 0], "The plot shows"), idx, { ...allOn, includeImages: false }), null);
+
+	// Prose-only and trivial single-variable sentence stay at full speed
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(0, [4, 0], "This example has no formulas at all."), idx, allOn), null);
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(0, [4, 0], "Let ex be a positive real number."), idx, allOn), null);
+	// Sentence with nontrivial inline formula slows down
+	assert.equal(
+		formulas.classifySegmentForSlowdown(mkSeg(0, [4, 1], "A given map gee equals the tuple gee one through gee kay is smooth."), idx, allOn),
+		"inline-heavy"
+	);
+	// Sentence with 3+ short inline symbols slows down
+	assert.equal(
+		formulas.classifySegmentForSlowdown(mkSeg(0, [5, 0], "For all alpha, beta, and gamma in the set, the claim holds."), idx, allOn),
+		"inline-heavy"
+	);
+
+	// Dynamic updateSlowdownIndex promotes an inline formula once enhanced spokenText arrives
+	const idxLive = formulas.buildSlowdownIndex([
+		{ key: "i_live", kind: "inline", pageIndex: 1, blockRef: [0], rawText: "f(x)", styledText: "f(x)" },
+	], {});
+	assert.equal(formulas.classifySegmentForSlowdown(mkSeg(1, [0, 0], "Evaluate f(x) now."), idxLive, allOn), null);
+	formulas.updateSlowdownIndex(idxLive, [
+		{ formula: { key: "i_live", kind: "inline", pageIndex: 1, blockRef: [0] }, spokenText: "eff of ex evaluated along the smooth boundary curve" },
+	]);
+	assert.equal(
+		formulas.classifySegmentForSlowdown(mkSeg(1, [0, 0], "Evaluate eff of ex evaluated along the smooth boundary curve now."), idxLive, allOn),
+		"inline-heavy"
+	);
+
+	// Effective speed math: relative, capped, both, never speeds up above baseSpeed, never below 0.5x
+	assert.equal(formulas.computeEffectivePlaybackSpeed(2.0, null, { slowdownMode: "relative", slowdownFactor: 0.75 }), 2.0);
+	assert.equal(formulas.computeEffectivePlaybackSpeed(2.0, "display", { slowdownMode: "relative", slowdownFactor: 0.75 }), 1.5);
+	assert.equal(formulas.computeEffectivePlaybackSpeed(2.0, "display", { slowdownMode: "capped", slowdownMaxSpeed: 1.25 }), 1.25);
+	assert.equal(formulas.computeEffectivePlaybackSpeed(1.0, "display", { slowdownMode: "capped", slowdownMaxSpeed: 1.25 }), 1.0);
+	assert.equal(formulas.computeEffectivePlaybackSpeed(2.0, "display", { slowdownMode: "both", slowdownFactor: 0.75, slowdownMaxSpeed: 1.25 }), 1.25);
+	assert.equal(formulas.computeEffectivePlaybackSpeed(1.4, "display", { slowdownMode: "both", slowdownFactor: 0.75, slowdownMaxSpeed: 1.25 }), 1.05);
+	assert.equal(formulas.computeEffectivePlaybackSpeed(0.6, "display", { slowdownMode: "relative", slowdownFactor: 0.5 }), 0.5);
+});
+
 // --- Runner ----------------------------------------------------------------
 
 (async () => {

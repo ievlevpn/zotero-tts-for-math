@@ -1918,6 +1918,171 @@ function hotUpdateSegmentsList(segments, activeIdx, pageIndex, descriptionsByKey
 	return updatedCount;
 }
 
+// --- Playback Slowdown Classification & Effective Speed --------------------
+
+const HEAVY_INLINE_OP_RE = /[∫∑∏√∂∇‖∥⟨⟩⌈⌉⌊⌋]/;
+const INLINE_MATH_OP_COUNT_RE = /[=≠<>≤≥⩽⩾≈≡≅∼~∈∉⊂⊆→⟶←↪↦⇒⇔+\-−–×·⋅±∓∘∪∩⊕⊗\/_^]/g;
+
+function countWords(text) {
+	if (!text) return 0;
+	const trimmed = String(text).trim();
+	return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
+function isHeavyInlineFormula(formula, spokenText = "") {
+	if (!formula || formula.kind !== "inline") return false;
+	const spokenWords = countWords(spokenText);
+	if (spokenWords >= 6) return true;
+	const raw = String(formula.styledText || formula.rawText || "").replace(/\s+/g, "");
+	if (!raw) return false;
+	if (raw.length >= 10) return true;
+	if (HEAVY_INLINE_OP_RE.test(raw)) return true;
+	const opMatches = raw.match(INLINE_MATH_OP_COUNT_RE);
+	if (opMatches && opMatches.length >= 2) return true;
+	return false;
+}
+
+function segmentContainsFormulaToken(segText, token) {
+	if (!segText || !token) return false;
+	const norm = String(token).replace(/\s+/g, " ").trim();
+	if (!norm) return false;
+	if (norm.length >= 4 || /[^A-Za-z0-9]/.test(norm)) {
+		return segText.includes(norm);
+	}
+	const esc = norm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	return new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`).test(segText);
+}
+
+// Precompute an O(1) lookup index keyed by pageIndex -> topBlock so synchronous
+// Read Aloud segment transitions can classify display equations, tables, figures,
+// and formula-heavy sentences without touching disk or scanning the full SDT.
+function buildSlowdownIndex(formulas, descriptionsByKey = {}) {
+	const index = new Map(); // pageIndex -> Map<topBlock, { blockTargets, inlines, inlineByKey }>
+	if (!Array.isArray(formulas)) return index;
+	for (const f of formulas) {
+		if (!f || !Array.isArray(f.blockRef) || !f.blockRef.length) continue;
+		let byTop = index.get(f.pageIndex);
+		if (!byTop) {
+			byTop = new Map();
+			index.set(f.pageIndex, byTop);
+		}
+		const top = f.blockRef[0];
+		let bucket = byTop.get(top);
+		if (!bucket) {
+			bucket = { blockTargets: [], inlines: [], inlineByKey: new Map() };
+			byTop.set(top, bucket);
+		}
+		if (f.kind === "display" || f.kind === "table" || f.kind === "image") {
+			bucket.blockTargets.push({ kind: f.kind, blockRef: f.blockRef });
+		} else if (f.kind === "inline") {
+			const spokenText = typeof descriptionsByKey[f.key] === "string" ? descriptionsByKey[f.key].trim() : "";
+			const rec = {
+				key: f.key,
+				blockRef: f.blockRef,
+				rawText: String(f.rawText || "").replace(/\s+/g, " ").trim(),
+				spokenText,
+				spokenWords: countWords(spokenText),
+				heavy: isHeavyInlineFormula(f, spokenText),
+				formula: f,
+			};
+			bucket.inlines.push(rec);
+			bucket.inlineByKey.set(f.key, rec);
+		}
+	}
+	return index;
+}
+
+function updateSlowdownIndex(index, entries) {
+	if (!index || !Array.isArray(entries)) return;
+	for (const item of entries) {
+		const f = item?.formula;
+		if (!f || f.kind !== "inline" || !Array.isArray(f.blockRef) || !f.blockRef.length) continue;
+		const bucket = index.get(f.pageIndex)?.get(f.blockRef[0]);
+		const rec = bucket?.inlineByKey?.get(f.key);
+		if (!rec) continue;
+		const spokenText = typeof item.spokenText === "string" ? item.spokenText.trim() : "";
+		rec.spokenText = spokenText;
+		rec.spokenWords = countWords(spokenText);
+		rec.heavy = isHeavyInlineFormula(rec.formula, spokenText);
+	}
+}
+
+function hasAnySlowdownEnabled(cfg) {
+	if (!cfg || cfg.enabled === false) return false;
+	return !!(
+		cfg.slowdownDisplay
+		|| cfg.slowdownInlineHeavy
+		|| cfg.slowdownTables
+		|| (cfg.includeImages && cfg.slowdownFigures)
+	);
+}
+
+function classifySegmentForSlowdown(segment, slowdownIndex, cfg, opts = {}) {
+	if (!segment || !slowdownIndex || !hasAnySlowdownEnabled(cfg)) return null;
+	const unwrap = typeof opts.waive === "function" ? opts.waive : (x) => x;
+	const seg = unwrap(segment);
+	if (!seg) return null;
+	const sp = unwrap(seg.sourcePosition);
+	const pageIndex = sp?.pageIndex;
+	if (!Number.isInteger(pageIndex)) return null;
+	const pos = unwrap(seg.position);
+	const posStart = unwrap(pos?.start);
+	const topBlock = posStart?.[0];
+	if (!Number.isInteger(topBlock)) return null;
+
+	const bucket = slowdownIndex.get(pageIndex)?.get(topBlock);
+	if (!bucket) return null;
+
+	for (const bt of bucket.blockTargets) {
+		if (!posMatchesBlockRef(posStart, bt.blockRef)) continue;
+		if (bt.kind === "display" && cfg.slowdownDisplay) return "display";
+		if (bt.kind === "table" && cfg.slowdownTables) return "table";
+		if (bt.kind === "image" && cfg.includeImages && cfg.slowdownFigures) return "image";
+	}
+
+	if (cfg.slowdownInlineHeavy && bucket.inlines.length && typeof seg.text === "string" && seg.text.trim()) {
+		const segText = seg.text;
+		let matchedCount = 0;
+		let matchedSpokenWords = 0;
+		for (const inl of bucket.inlines) {
+			if (!posMatchesBlockRef(posStart, inl.blockRef)) continue;
+			const matchedSpoken = inl.spokenText && segmentContainsFormulaToken(segText, inl.spokenText);
+			const matchedRaw = !matchedSpoken && inl.rawText && segmentContainsFormulaToken(segText, inl.rawText);
+			if (!matchedSpoken && !matchedRaw) continue;
+			if (inl.heavy) return "inline-heavy";
+			matchedCount++;
+			matchedSpokenWords += matchedSpoken ? inl.spokenWords : Math.max(1, countWords(inl.rawText));
+		}
+		if (matchedCount >= 3) return "inline-heavy";
+		if (matchedCount >= 2) {
+			const segWords = countWords(segText);
+			if (segWords > 0 && (matchedSpokenWords / segWords) >= 0.35) {
+				return "inline-heavy";
+			}
+		}
+	}
+
+	return null;
+}
+
+function computeEffectivePlaybackSpeed(baseSpeed, matchedKind, cfg = {}) {
+	if (!Number.isFinite(baseSpeed) || baseSpeed <= 0) return baseSpeed;
+	if (!matchedKind) return baseSpeed;
+	const mode = cfg.slowdownMode || "relative";
+	const factor = Math.max(0.4, Math.min(1.0, Number(cfg.slowdownFactor) || 0.75));
+	const cap = Math.max(0.5, Math.min(3.0, Number(cfg.slowdownMaxSpeed) || 1.25));
+	const relTarget = Math.round(baseSpeed * factor * 100) / 100;
+	const capTarget = Math.round(cap * 100) / 100;
+
+	let target;
+	if (mode === "capped") target = capTarget;
+	else if (mode === "both") target = Math.min(relTarget, capTarget);
+	else target = relTarget;
+
+	// Slowdown never speeds up past the user's base reading speed and stays >= 0.5x
+	return Math.max(0.5, Math.min(baseSpeed, target));
+}
+
 if (typeof module !== "undefined" && module.exports) {
 	module.exports = {
 		parseTextMap,
@@ -1936,6 +2101,12 @@ if (typeof module !== "undefined" && module.exports) {
 		replaceInlineInSegmentText,
 		orderPageIndicesFromStart,
 		hotUpdateSegmentsList,
+		isHeavyInlineFormula,
+		buildSlowdownIndex,
+		updateSlowdownIndex,
+		hasAnySlowdownEnabled,
+		classifySegmentForSlowdown,
+		computeEffectivePlaybackSpeed,
 		makeFormulaKey,
 		getBlockFullText,
 		isMathUnicodeCode,

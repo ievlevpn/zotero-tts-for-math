@@ -109,6 +109,19 @@
 		const prefetchIn = el("tfm-prefetch-pages");
 		const scaleIn = el("tfm-crop-scale");
 
+		const slowdownDisplayCb = el("tfm-slowdown-display");
+		const slowdownInlineHeavyCb = el("tfm-slowdown-inline-heavy");
+		const slowdownTablesCb = el("tfm-slowdown-tables");
+		const slowdownFiguresRow = el("tfm-slowdown-figures-row");
+		const slowdownFiguresCb = el("tfm-slowdown-figures");
+		const slowdownSpeedWrap = el("tfm-slowdown-speed-wrap");
+		const slowdownModeSel = el("tfm-slowdown-mode");
+		const slowdownFactorLabel = el("tfm-slowdown-factor-label");
+		const slowdownFactorIn = el("tfm-slowdown-factor");
+		const slowdownCapLabel = el("tfm-slowdown-cap-label");
+		const slowdownCapIn = el("tfm-slowdown-cap");
+		const slowdownHintEl = el("tfm-slowdown-hint");
+
 		const cacheStatsEl = el("tfm-cache-stats");
 		const tokenStatsEl = el("tfm-token-stats");
 		const cacheClearBtn = el("tfm-cache-clear");
@@ -119,6 +132,11 @@
 		setMenuOptions(styleSel, styles.STYLE_ORDER.map((id) => ({ value: id, label: styles.STYLE_PRESETS[id].label })));
 		setMenuOptions(tableStyleSel, styles.TABLE_STYLE_ORDER.map((id) => ({ value: id, label: styles.TABLE_STYLE_PRESETS[id].label })));
 		setMenuOptions(imageStyleSel, styles.IMAGE_STYLE_ORDER.map((id) => ({ value: id, label: styles.IMAGE_STYLE_PRESETS[id].label })));
+		setMenuOptions(slowdownModeSel, [
+			{ value: "relative", label: "Relative (multiply reading speed)" },
+			{ value: "capped", label: "Capped (maximum speed)" },
+			{ value: "both", label: "Relative + capped (whichever is slower)" },
+		]);
 
 		const llmConfigs = providers.readLlmForZoteroConfigs((k) => Zotero.Prefs.get(k, true));
 
@@ -216,10 +234,46 @@
 			extraIn.value = cfg.extraInstructions || "";
 		}
 
+		function syncSlowdownUI(cfg) {
+			slowdownDisplayCb.checked = !!cfg.slowdownDisplay;
+			slowdownInlineHeavyCb.checked = !!cfg.slowdownInlineHeavy;
+			slowdownTablesCb.checked = !!cfg.slowdownTables;
+			slowdownFiguresCb.checked = !!cfg.slowdownFigures;
+			slowdownFiguresRow.style.display = cfg.includeImages ? "" : "none";
+
+			const mode = cfg.slowdownMode || "relative";
+			setMenuValue(slowdownModeSel, mode);
+			slowdownFactorIn.value = String(cfg.slowdownFactor);
+			slowdownCapIn.value = String(cfg.slowdownMaxSpeed);
+
+			const showFactor = mode === "relative" || mode === "both";
+			const showCap = mode === "capped" || mode === "both";
+			slowdownFactorLabel.style.display = showFactor ? "" : "none";
+			slowdownFactorIn.style.display = showFactor ? "" : "none";
+			slowdownCapLabel.style.display = showCap ? "" : "none";
+			slowdownCapIn.style.display = showCap ? "" : "none";
+
+			const anyChecked = !!(
+				cfg.slowdownDisplay
+				|| cfg.slowdownInlineHeavy
+				|| cfg.slowdownTables
+				|| (cfg.includeImages && cfg.slowdownFigures)
+			);
+			slowdownSpeedWrap.style.opacity = anyChecked ? "1" : "0.55";
+			if (!anyChecked) {
+				slowdownHintEl.textContent = "Check one or more items above to enable playback slowdown.";
+			} else {
+				const at2 = api.formulas.computeEffectivePlaybackSpeed(2.0, "display", cfg);
+				const at15 = api.formulas.computeEffectivePlaybackSpeed(1.5, "display", cfg);
+				slowdownHintEl.textContent = `Example: 2.0× → ${at2.toFixed(2)}× · 1.5× → ${at15.toFixed(2)}× (never speeds up above your base reading speed).`;
+			}
+		}
+
 		function loadAll() {
 			const cfg = getConfig();
 			syncProviderUI(cfg);
 			syncStyleUI(cfg);
+			syncSlowdownUI(cfg);
 			enabledCb.checked = cfg.enabled;
 			displayCb.checked = cfg.includeDisplay;
 			inlineCb.checked = cfg.includeInline;
@@ -367,7 +421,9 @@
 		tablesCb.addEventListener("change", () => setPref("includeTables", tablesCb.checked));
 		imagesCb.addEventListener("change", () => {
 			setPref("includeImages", imagesCb.checked);
-			syncStyleUI(getConfig());
+			const nextCfg = getConfig();
+			syncStyleUI(nextCfg);
+			syncSlowdownUI(nextCfg);
 		});
 		localLexiconCb.addEventListener("change", () => setPref("useLocalLexicon", localLexiconCb.checked));
 		autoJitCb.addEventListener("change", () => setPref("autoJit", autoJitCb.checked));
@@ -390,6 +446,40 @@
 			const v = Math.max(1.25, Math.min(3.5, parseFloat(scaleIn.value) || 1.65));
 			scaleIn.value = String(v);
 			setPref("cropScale", v);
+		});
+
+		// Playback slowdown listeners
+		slowdownDisplayCb.addEventListener("change", () => {
+			setPref("slowdownDisplay", slowdownDisplayCb.checked);
+			syncSlowdownUI(getConfig());
+		});
+		slowdownInlineHeavyCb.addEventListener("change", () => {
+			setPref("slowdownInlineHeavy", slowdownInlineHeavyCb.checked);
+			syncSlowdownUI(getConfig());
+		});
+		slowdownTablesCb.addEventListener("change", () => {
+			setPref("slowdownTables", slowdownTablesCb.checked);
+			syncSlowdownUI(getConfig());
+		});
+		slowdownFiguresCb.addEventListener("change", () => {
+			setPref("slowdownFigures", slowdownFiguresCb.checked);
+			syncSlowdownUI(getConfig());
+		});
+		slowdownModeSel.addEventListener("command", () => {
+			setPref("slowdownMode", slowdownModeSel.value);
+			syncSlowdownUI(getConfig());
+		});
+		slowdownFactorIn.addEventListener("change", () => {
+			const v = Math.round(Math.max(0.4, Math.min(1.0, parseFloat(slowdownFactorIn.value) || 0.75)) * 100) / 100;
+			slowdownFactorIn.value = String(v);
+			setPref("slowdownFactor", v);
+			syncSlowdownUI(getConfig());
+		});
+		slowdownCapIn.addEventListener("change", () => {
+			const v = Math.round(Math.max(0.5, Math.min(3.0, parseFloat(slowdownCapIn.value) || 1.25)) * 100) / 100;
+			slowdownCapIn.value = String(v);
+			setPref("slowdownMaxSpeed", v);
+			syncSlowdownUI(getConfig());
 		});
 
 		// Cache & lifetime token usage stats

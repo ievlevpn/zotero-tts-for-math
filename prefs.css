@@ -85,6 +85,12 @@
 	margin-bottom: 4px;
 }
 
+.tfm-sublabel {
+	font-size: 12.5px;
+	font-weight: 600;
+	margin: 4px 0 4px;
+}
+
 .tfm-checks {
 	display: flex;
 	flex-direction: column;
