@@ -720,11 +720,23 @@ test("cacheStore persists multi-style entries and clears cleanly", async () => {
 		// Evict memory to force reading from disk
 		store.evictMemory();
 		const nat = await store.getStyleEntries("doc-hash-1", "natural-1111");
+		const natRecs = await store.getStyleFormulaRecords("doc-hash-1", "natural-1111");
 		const brf = await store.getStyleEntries("doc-hash-1", "brief-2222");
 		const vis = await store.getVisualIndex("doc-hash-1", "natural-1111");
 		assert.deepEqual(nat, { "b1:0-5:aaaa": "x squared", "b2:0-3:bbbb": "R to the d" });
+		assert.equal(natRecs["b1:0-5:aaaa"].model, "gemini-2.5-flash");
 		assert.deepEqual(brf, { "b1:0-5:aaaa": "a quadratic term" });
 		assert.equal(vis.get("R^d\u00008:abcd"), "R to the d");
+
+		// Overwriting one formula with a stronger model preserves other cached formulas (shared across models)
+		await store.putFormulas("doc-hash-1", "natural-1111", [
+			{ key: "b1:0-5:aaaa", kind: "display", pageIndex: 0, rawText: "x^2", spokenText: "ex squared" },
+		], { styleLabel: "Natural", model: "gpt-6.3-astra" });
+		const afterRegen = await store.getStyleFormulaRecords("doc-hash-1", "natural-1111");
+		assert.equal(afterRegen["b1:0-5:aaaa"].spokenText, "ex squared");
+		assert.equal(afterRegen["b1:0-5:aaaa"].model, "gpt-6.3-astra");
+		assert.equal(afterRegen["b2:0-3:bbbb"].spokenText, "R to the d");
+		assert.equal(afterRegen["b2:0-3:bbbb"].model, "gemini-2.5-flash");
 
 		const st = await store.stats();
 		assert.equal(st.count, 1);

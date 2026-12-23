@@ -716,7 +716,9 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	const signal = options.signal || null;
 	const onProgress = options.onProgress || (() => {});
 	const pageFilter = options.pageFilter || null;
+	const formulaKeys = options.formulaKeys || null;
 	const force = !!options.force;
+	const skipLocalLexicon = !!options.skipLocalLexicon || (force && !!formulaKeys);
 
 	// Ensure SDT is loaded and inspect cached formula list (never disturbs active
 	// Read Aloud overlay when every formula on the requested pages is already cached).
@@ -728,7 +730,8 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	const hadOverlay = activeOverlays.has(internal);
 	const docKey = await getDocKey(reader);
 	const style = mods.resolveStylePrompt(cfg);
-	const allFormulas = getCachedFormulasForSDT(internal, sdt, cfg, pageFilter);
+	const discovered = getCachedFormulasForSDT(internal, sdt, cfg, pageFilter);
+	const allFormulas = formulaKeys ? discovered.filter((f) => formulaKeys.has(f.key)) : discovered;
 	if (hadOverlay && !activeOverlays.has(internal)) {
 		try { await applyOverlayForReader(reader, internal, sdt); } catch {}
 	}
@@ -741,11 +744,12 @@ async function enhanceReaderFormulas(reader, options = {}) {
 	}
 
 	// Pre-LLM deterministic lexicon pass (0 tokens, consistent pronunciation)
-	// Resolves unambiguous simple inline leaves BEFORE rendering any PDF canvases!
+	// Resolves unambiguous simple inline leaves BEFORE rendering any PDF canvases
+	// (skipped when user explicitly forces regeneration of a specific formula).
 	const localHits = [];
 	const pending = [];
 	for (const f of pendingAll) {
-		const hit = mods.trySpeakSimpleFormula(f, cfg);
+		const hit = skipLocalLexicon ? null : mods.trySpeakSimpleFormula(f, cfg);
 		if (hit) {
 			localHits.push({ formula: f, spokenText: hit.spokenText });
 		} else {
@@ -1604,6 +1608,16 @@ const POPOVER_CSS = `
 	display: inline-block; font-size: 9px; font-weight: 700; letter-spacing: 0.04em;
 	padding: 1px 5px; border-radius: 4px; color: #ffffff; margin-right: 6px; vertical-align: 1px;
 }
+#tfm-popover .tfm-icon-btn {
+	display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto;
+	width: 20px; height: 20px; padding: 0; border-radius: 5px; border: none;
+	background: transparent; color: var(--tfm-muted); font-size: 12px; cursor: pointer;
+	opacity: 0.65; transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+#tfm-popover .tfm-icon-btn:hover:not(:disabled) {
+	opacity: 1; background: var(--tfm-surface-hover); color: var(--tfm-fg);
+}
+#tfm-popover .tfm-icon-btn:disabled { opacity: 0.3; cursor: default; }
 `;
 
 async function togglePopover(reader, doc, anchorBtn) {
@@ -1782,6 +1796,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 	modelBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		styleMenu.style.display = "none";
+		regenMenu.style.display = "none";
 		if (modelMenu.style.display !== "block") {
 			renderModelMenu();
 			modelMenu.style.display = "block";
@@ -1825,11 +1840,13 @@ async function togglePopover(reader, doc, anchorBtn) {
 	styleBtn.addEventListener("click", (ev) => {
 		ev.stopPropagation();
 		modelMenu.style.display = "none";
+		regenMenu.style.display = "none";
 		styleMenu.style.display = styleMenu.style.display === "block" ? "none" : "block";
 	});
 	panel.addEventListener("click", () => {
 		styleMenu.style.display = "none";
 		modelMenu.style.display = "none";
+		regenMenu.style.display = "none";
 	});
 	const styleWrap = h(doc, "div", { style: { position: "relative", minWidth: "0" } }, [styleBtn, styleMenu]);
 	const styleRow = h(doc, "div", { className: "tfm-field-grid", style: { marginTop: "7px" } }, [
@@ -1851,13 +1868,55 @@ async function togglePopover(reader, doc, anchorBtn) {
 	const precacheLabel = h(doc, "div", {
 		textContent: "PRE-CACHE NOW",
 		className: "tfm-muted",
-		style: { fontSize: "10px", fontWeight: "700", letterSpacing: "0.05em", marginBottom: "6px" },
+		style: { fontSize: "10px", fontWeight: "700", letterSpacing: "0.05em" },
 	});
+	const regenBtn = h(doc, "button", {
+		type: "button",
+		className: "tfm-btn tfm-btn-ghost",
+		textContent: "Regenerate ▾",
+		title: "Re-generate already-cached items using the currently selected model",
+		style: { padding: "1px 6px", fontSize: "11px" },
+	});
+	const regenMenu = h(doc, "div", {
+		className: "tfm-menu",
+		style: { left: "auto", right: "0", minWidth: "175px" },
+	});
+	const regenPageItem = makeMenuItem("Regenerate Page 1", false, (ev) => {
+		ev.stopPropagation();
+		regenMenu.style.display = "none";
+		startJob(new Set([getCurrentPageIndex(reader)]), { force: true });
+	});
+	const regenNext5Item = makeMenuItem("Regenerate Pages 1–5", false, (ev) => {
+		ev.stopPropagation();
+		regenMenu.style.display = "none";
+		const start = getCurrentPageIndex(reader);
+		const numPages = Number(getPdfApp(reader)?.app?.pdfDocument?.numPages) || (start + 5);
+		const pages = new Set();
+		for (let p = start; p < Math.min(numPages, start + 5); p++) pages.add(p);
+		startJob(pages, { force: true });
+	});
+	const regenAllItem = makeMenuItem("Regenerate Whole PDF", false, (ev) => {
+		ev.stopPropagation();
+		regenMenu.style.display = "none";
+		startJob(null, { force: true });
+	});
+	regenMenu.append(regenPageItem, regenNext5Item, regenAllItem);
+	regenBtn.addEventListener("click", (ev) => {
+		ev.stopPropagation();
+		modelMenu.style.display = "none";
+		styleMenu.style.display = "none";
+		regenMenu.style.display = regenMenu.style.display === "block" ? "none" : "block";
+	});
+	const regenWrap = h(doc, "div", { style: { position: "relative", display: "none" } }, [regenBtn, regenMenu]);
+	const precacheTopRow = h(doc, "div", { className: "tfm-row-between", style: { marginBottom: "6px" } }, [
+		precacheLabel,
+		regenWrap,
+	]);
 	const enhancePageBtn = h(doc, "button", { type: "button", className: "tfm-btn tfm-btn-primary", textContent: "Page 1" });
 	const enhanceNext5Btn = h(doc, "button", { type: "button", className: "tfm-btn", textContent: "Pages 1–5" });
 	const enhanceAllBtn = h(doc, "button", { type: "button", className: "tfm-btn", textContent: "Whole PDF" });
 	const btnGrid = h(doc, "div", { className: "tfm-action-grid" }, [enhancePageBtn, enhanceNext5Btn, enhanceAllBtn]);
-	precacheWrap.append(precacheLabel, btnGrid);
+	precacheWrap.append(precacheTopRow, btnGrid);
 
 	const progressWrap = h(doc, "div", { className: "tfm-progress-card", style: { display: "none" } });
 	const progressTitleEl = h(doc, "div", { style: { fontSize: "12px", fontWeight: "600" }, textContent: "Preparing…" });
@@ -2011,9 +2070,9 @@ async function togglePopover(reader, doc, anchorBtn) {
 
 			const docKey = await getDocKey(reader);
 			const style = mods.resolveStylePrompt(cfg);
-			const cachedMap = await cacheStore.getStyleEntries(docKey, style.styleHash);
+			const cachedRecords = await cacheStore.getStyleFormulaRecords(docKey, style.styleHash);
 			const docUsage = await cacheStore.getStyleUsage(docKey, style.styleHash);
-			const cachedCount = allFormulas.filter((f) => Object.prototype.hasOwnProperty.call(cachedMap, f.key)).length;
+			const cachedCount = allFormulas.filter((f) => Object.prototype.hasOwnProperty.call(cachedRecords, f.key)).length;
 			const mathPages = new Set(allFormulas.map((f) => f.pageIndex));
 			const curPage = getCurrentPageIndex(reader);
 			const pageFormulas = allFormulas.filter((f) => f.pageIndex === curPage);
@@ -2033,6 +2092,9 @@ async function togglePopover(reader, doc, anchorBtn) {
 			enhancePageBtn.textContent = `Page ${curPage + 1} (${pageFormulas.length})`;
 			enhanceNext5Btn.textContent = `Pages ${curPage + 1}–${end5}`;
 			enhanceAllBtn.title = `Batch-process all ${allFormulas.length} items across ${mathPages.size} pages`;
+			regenWrap.style.display = cachedCount > 0 ? "block" : "none";
+			regenPageItem.textContent = `   Regenerate Page ${curPage + 1} (${pageFormulas.length})`;
+			regenNext5Item.textContent = `   Regenerate Pages ${curPage + 1}–${end5}`;
 			previewTitleEl.textContent = `Page ${curPage + 1} preview`;
 
 			onPillBtn.dataset.on = String(!!cfg.enabled);
@@ -2056,7 +2118,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 			}
 
 			for (const f of pageFormulas) {
-				const spoken = cachedMap[f.key];
+				const rec = cachedRecords[f.key];
+				const spoken = rec ? rec.spokenText : undefined;
 				const badge = h(doc, "span", {
 					className: "tfm-badge",
 					textContent: f.kind === "table" ? "TABLE" : f.kind === "display" ? "DISPLAY" : "INLINE",
@@ -2064,14 +2127,42 @@ async function togglePopover(reader, doc, anchorBtn) {
 						background: f.kind === "table" ? "#7c3aed" : f.kind === "display" ? "#1d4ed8" : "#0f766e",
 					},
 				});
-				const rawEl = h(doc, "div", {
+				const rawTextSpan = h(doc, "span", {
 					className: "tfm-muted",
-					style: { fontSize: "11px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+					style: { flex: "1", minWidth: "0", fontSize: "11px", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
 				}, [badge, f.rawText]);
+
+				const regenItemBtn = h(doc, "button", {
+					type: "button",
+					className: "tfm-icon-btn",
+					textContent: "↻",
+					title: `Regenerate this item with ${cfg.providerLabel}`,
+					onClick: (ev) => {
+						ev.stopPropagation();
+						startJob(new Set([f.pageIndex]), {
+							force: true,
+							formulaKeys: new Set([f.key]),
+							skipLocalLexicon: true,
+						});
+					},
+				});
+				const cardTop = h(doc, "div", {
+					style: { display: "flex", alignItems: "center", gap: "4px", minWidth: "0" },
+				}, [rawTextSpan, regenItemBtn]);
+
+				const sourceHint = !rec
+					? "Click to enter spoken description"
+					: rec.edited
+						? "Click to edit · Manually edited"
+						: rec.model === "local-lexicon"
+							? "Click to edit · Local lexicon (0 tokens)"
+							: rec.model
+								? `Click to edit · Generated by ${rec.model}`
+								: "Click to edit spoken description";
 
 				const spokenEl = h(doc, "div", {
 					textContent: spoken !== undefined ? (spoken || "(skipped / silent)") : "Not enhanced yet",
-					title: "Click to edit spoken description",
+					title: sourceHint,
 					style: {
 						fontSize: "12px",
 						marginTop: "3px",
@@ -2110,7 +2201,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 					input.focus();
 				});
 
-				previewList.append(h(doc, "div", { className: "tfm-card" }, [rawEl, spokenEl]));
+				previewList.append(h(doc, "div", { className: "tfm-card" }, [cardTop, spokenEl]));
 			}
 		} catch (e) {
 			summaryTextEl.textContent = `Error inspecting formulas: ${e?.message || e}`;
@@ -2210,7 +2301,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		}
 	}
 
-	async function startJob(pageFilter) {
+	async function startJob(pageFilter, jobOpts = {}) {
 		const existingJob = activeJobs.get(reader);
 		if (existingJob) {
 			attachToRunningJob(existingJob);
@@ -2236,6 +2327,9 @@ async function togglePopover(reader, doc, anchorBtn) {
 		try {
 			const res = await enhanceReaderFormulas(reader, {
 				pageFilter,
+				force: !!jobOpts.force,
+				formulaKeys: jobOpts.formulaKeys || null,
+				skipLocalLexicon: !!jobOpts.skipLocalLexicon,
 				signal: abortController.signal,
 				onProgress: (p) => job.emit({ type: "progress", progress: p }),
 			});

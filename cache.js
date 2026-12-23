@@ -177,6 +177,23 @@ function createCacheStore(io) {
 		return out;
 	}
 
+	async function getStyleFormulaRecords(docKey, styleHash) {
+		const doc = await loadDoc(docKey);
+		const bucket = doc.styles[styleHash];
+		if (!bucket || typeof bucket.formulas !== "object") return {};
+		const out = {};
+		for (const [k, v] of Object.entries(bucket.formulas)) {
+			if (v && typeof v.spokenText === "string") {
+				out[k] = {
+					spokenText: v.spokenText,
+					model: v.model || bucket.model || "",
+					edited: !!v.edited,
+				};
+			}
+		}
+		return out;
+	}
+
 	// Build a Map of `${trimmedRawText}\0${visualHash}` -> spokenText for 0-token
 	// cross-page reuse of identical inline formulas across separate runs / JIT.
 	async function getVisualIndex(docKey, styleHash) {
@@ -214,11 +231,13 @@ function createCacheStore(io) {
 
 		for (const item of entries) {
 			if (!item || !item.key || typeof item.spokenText !== "string") continue;
+			const itemModel = item.model !== undefined ? item.model : (meta.model || "");
 			bucket.formulas[item.key] = {
 				kind: item.kind || "display",
 				pageIndex: Number.isInteger(item.pageIndex) ? item.pageIndex : 0,
 				rawText: typeof item.rawText === "string" ? item.rawText.slice(0, 400) : "",
 				spokenText: item.spokenText,
+				...(itemModel ? { model: itemModel } : {}),
 				...(item.visualHash ? { visualHash: item.visualHash } : {}),
 				edited: !!item.edited,
 			};
@@ -326,6 +345,7 @@ function createCacheStore(io) {
 	return {
 		loadDoc,
 		getStyleEntries,
+		getStyleFormulaRecords,
 		getStyleUsage,
 		getVisualIndex,
 		putFormulas,

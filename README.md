@@ -34,6 +34,7 @@ Click the **Σ🔊** button in the PDF reader toolbar to open the quick popover:
 - **Pages N–M** — process the next 5 pages.
 - **Whole PDF** — batch-process and cache the entire paper in one go (safe to **Cancel** mid-run — every completed batch is kept in cache).
 - **Switch Model & Style right in the viewer** — pick a faster/cheaper model (e.g. `gpt-5.4-mini`, `haiku`, `gemini-4-hydrogen-low`, `gemini-2.5-flash`), switch between discovered backends, or enter a custom model ID without leaving the PDF or changing **LLM for Zotero**.
+- **Shared cache across models + targeted regeneration** — cached descriptions are keyed by `(PDF, style)`, so switching models reuses everything already generated at 0 tokens. If you're unsatisfied with a cheaper model's result, switch to a stronger model and click **`↻`** on any individual formula/table card (or **`Regenerate ▾`** for a page, 5 pages, or the whole PDF).
 - **Click any item** in the current-page preview list to edit its spoken wording and save your override straight into the cache.
 
 Prose keeps Zotero's word-by-word highlighting during Read Aloud, while enhanced formulas and tables highlight their exact bounding boxes on the page. When Read Aloud stops, the original document text is restored cleanly.
