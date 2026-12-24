@@ -2396,7 +2396,6 @@ async function togglePopover(reader, doc, anchorBtn) {
 				if (cb) cb(id);
 			});
 			if (preset.summary) {
-				itemBtn.title = preset.summary;
 				const showSummary = () => { descEl.textContent = preset.summary; };
 				itemBtn.addEventListener("mouseenter", showSummary);
 				itemBtn.addEventListener("focus", showSummary);
