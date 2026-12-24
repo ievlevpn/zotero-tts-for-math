@@ -2041,7 +2041,7 @@ const POPOVER_CSS = `
 #tfm-popover .tfm-select-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #tfm-popover .tfm-menu {
 	display: none; position: absolute; top: calc(100% + 4px); left: 0; right: 0;
-	max-height: 240px; overflow-y: auto; z-index: 100002;
+	max-height: 280px; overflow-y: auto; z-index: 100002;
 	background: var(--tfm-bg); color: var(--tfm-fg);
 	border: 1px solid var(--tfm-border-strong); border-radius: 8px;
 	box-shadow: var(--tfm-shadow); padding: 4px;
@@ -2058,6 +2058,11 @@ const POPOVER_CSS = `
 #tfm-popover .tfm-menu-item:hover { background: var(--tfm-surface-hover); }
 #tfm-popover .tfm-menu-item[data-active="true"] {
 	background: var(--tfm-accent-bg); color: var(--tfm-accent-fg); font-weight: 600;
+}
+#tfm-popover .tfm-menu-desc {
+	margin-top: 4px; padding: 6px 8px 4px; border-top: 1px solid var(--tfm-border);
+	font-size: 11px; line-height: 1.35; color: var(--tfm-muted);
+	white-space: normal; word-wrap: break-word;
 }
 #tfm-popover .tfm-input {
 	flex: 1; min-width: 0; padding: 4px 8px; font-size: 12px; font-family: inherit;
@@ -2361,48 +2366,77 @@ async function togglePopover(reader, doc, anchorBtn) {
 	let onStyleSelected = null;
 	let onTableStyleSelected = null;
 	let onImageStyleSelected = null;
-	const renderStyleMenuItems = () => {
-		styleMenu.replaceChildren();
-		for (const id of mods.STYLE_ORDER) {
-			const isCur = id === selectedStyleId;
-			styleMenu.append(makeMenuItem(mods.STYLE_PRESETS[id].label, isCur, (ev) => {
+	const renderStyleMenu = (menuEl, order, presets, getSelectedId, setSelectedId, btnEl, btnLabelEl, getOnSelect) => {
+		menuEl.replaceChildren();
+		const activeId = getSelectedId();
+		const activePreset = presets[activeId] || presets[order[0]];
+		if (activePreset?.summary) btnEl.title = activePreset.summary;
+
+		const descEl = h(doc, "div", {
+			className: "tfm-menu-desc",
+			textContent: activePreset?.summary || "",
+		});
+		const resetDesc = () => {
+			const cur = presets[getSelectedId()] || presets[order[0]];
+			descEl.textContent = cur?.summary || "";
+		};
+
+		for (const id of order) {
+			const preset = presets[id];
+			if (!preset) continue;
+			const isCur = id === activeId;
+			const itemBtn = makeMenuItem(preset.label, isCur, (ev) => {
 				ev.stopPropagation();
-				selectedStyleId = id;
-				styleBtnLabel.textContent = mods.STYLE_PRESETS[id].label;
-				styleMenu.style.display = "none";
-				renderStyleMenuItems();
-				if (onStyleSelected) onStyleSelected(id);
-			}));
+				setSelectedId(id);
+				btnLabelEl.textContent = preset.label;
+				if (preset.summary) btnEl.title = preset.summary;
+				menuEl.style.display = "none";
+				renderStyleMenu(menuEl, order, presets, getSelectedId, setSelectedId, btnEl, btnLabelEl, getOnSelect);
+				const cb = getOnSelect();
+				if (cb) cb(id);
+			});
+			if (preset.summary) {
+				itemBtn.title = preset.summary;
+				const showSummary = () => { descEl.textContent = preset.summary; };
+				itemBtn.addEventListener("mouseenter", showSummary);
+				itemBtn.addEventListener("focus", showSummary);
+			}
+			menuEl.append(itemBtn);
 		}
+		menuEl.onmouseleave = resetDesc;
+		menuEl.append(descEl);
 	};
-	const renderTableStyleMenuItems = () => {
-		tableStyleMenu.replaceChildren();
-		for (const id of mods.TABLE_STYLE_ORDER) {
-			const isCur = id === selectedTableStyleId;
-			tableStyleMenu.append(makeMenuItem(mods.TABLE_STYLE_PRESETS[id].label, isCur, (ev) => {
-				ev.stopPropagation();
-				selectedTableStyleId = id;
-				tableStyleBtnLabel.textContent = mods.TABLE_STYLE_PRESETS[id].label;
-				tableStyleMenu.style.display = "none";
-				renderTableStyleMenuItems();
-				if (onTableStyleSelected) onTableStyleSelected(id);
-			}));
-		}
-	};
-	const renderImageStyleMenuItems = () => {
-		imageStyleMenu.replaceChildren();
-		for (const id of mods.IMAGE_STYLE_ORDER) {
-			const isCur = id === selectedImageStyleId;
-			imageStyleMenu.append(makeMenuItem(mods.IMAGE_STYLE_PRESETS[id].label, isCur, (ev) => {
-				ev.stopPropagation();
-				selectedImageStyleId = id;
-				imageStyleBtnLabel.textContent = mods.IMAGE_STYLE_PRESETS[id].label;
-				imageStyleMenu.style.display = "none";
-				renderImageStyleMenuItems();
-				if (onImageStyleSelected) onImageStyleSelected(id);
-			}));
-		}
-	};
+
+	const renderStyleMenuItems = () => renderStyleMenu(
+		styleMenu,
+		mods.STYLE_ORDER,
+		mods.STYLE_PRESETS,
+		() => selectedStyleId,
+		(id) => { selectedStyleId = id; },
+		styleBtn,
+		styleBtnLabel,
+		() => onStyleSelected
+	);
+	const renderTableStyleMenuItems = () => renderStyleMenu(
+		tableStyleMenu,
+		mods.TABLE_STYLE_ORDER,
+		mods.TABLE_STYLE_PRESETS,
+		() => selectedTableStyleId,
+		(id) => { selectedTableStyleId = id; },
+		tableStyleBtn,
+		tableStyleBtnLabel,
+		() => onTableStyleSelected
+	);
+	const renderImageStyleMenuItems = () => renderStyleMenu(
+		imageStyleMenu,
+		mods.IMAGE_STYLE_ORDER,
+		mods.IMAGE_STYLE_PRESETS,
+		() => selectedImageStyleId,
+		(id) => { selectedImageStyleId = id; },
+		imageStyleBtn,
+		imageStyleBtnLabel,
+		() => onImageStyleSelected
+	);
 	renderStyleMenuItems();
 	renderTableStyleMenuItems();
 	renderImageStyleMenuItems();
@@ -2979,11 +3013,17 @@ async function togglePopover(reader, doc, anchorBtn) {
 			tableStyleRow.style.display = cfg.includeTables ? "" : "none";
 			imageStyleRow.style.display = cfg.includeImages ? "" : "none";
 			selectedStyleId = cfg.stylePreset;
-			styleBtnLabel.textContent = (mods.STYLE_PRESETS[selectedStyleId] || mods.STYLE_PRESETS.natural).label;
+			const activeFormulaPreset = mods.STYLE_PRESETS[selectedStyleId] || mods.STYLE_PRESETS.natural;
+			styleBtnLabel.textContent = activeFormulaPreset.label;
+			styleBtn.title = activeFormulaPreset.summary || "";
 			selectedTableStyleId = cfg.tableStylePreset;
-			tableStyleBtnLabel.textContent = (mods.TABLE_STYLE_PRESETS[selectedTableStyleId] || mods.TABLE_STYLE_PRESETS.explain).label;
+			const activeTablePreset = mods.TABLE_STYLE_PRESETS[selectedTableStyleId] || mods.TABLE_STYLE_PRESETS.explain;
+			tableStyleBtnLabel.textContent = activeTablePreset.label;
+			tableStyleBtn.title = activeTablePreset.summary || "";
 			selectedImageStyleId = cfg.imageStylePreset;
-			imageStyleBtnLabel.textContent = (mods.IMAGE_STYLE_PRESETS[selectedImageStyleId] || mods.IMAGE_STYLE_PRESETS.explain).label;
+			const activeImagePreset = mods.IMAGE_STYLE_PRESETS[selectedImageStyleId] || mods.IMAGE_STYLE_PRESETS.explain;
+			imageStyleBtnLabel.textContent = activeImagePreset.label;
+			imageStyleBtn.title = activeImagePreset.summary || "";
 			const cachedCount = allFormulas.filter((f) => Object.prototype.hasOwnProperty.call(cachedRecords, f.key)).length;
 			const mathPages = new Set(allFormulas.map((f) => f.pageIndex));
 			const curPage = getCurrentPageIndex(reader);
