@@ -3,8 +3,8 @@
     "tts-for-math@local": {
       "updates": [
         {
-          "version": "0.2.12",
-          "update_link": "https://github.com/ievlevpn/zotero-tts-for-math/releases/download/v0.2.12/tts-for-math.xpi",
+          "version": "0.2.13",
+          "update_link": "https://github.com/ievlevpn/zotero-tts-for-math/releases/download/v0.2.13/tts-for-math.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "6.999",
