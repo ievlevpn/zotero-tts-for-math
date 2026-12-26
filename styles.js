@@ -77,11 +77,19 @@ function resolveStylePrompt(config = {}) {
 		: preset.instructions;
 	const extra = typeof config.extraInstructions === "string" ? config.extraInstructions.trim() : "";
 	const full = extra ? `${base}\n\nAdditional user preferences:\n${extra}` : base;
+	// Built-in presets use a stable styleHash so minor prompt refinements across
+	// plugin updates never orphan existing per-PDF caches. Extra user instructions
+	// use an `-x<hash>` suffix, and custom prompts hash their full text.
+	const styleHash = presetId === "custom"
+		? `custom-${fnv1aHex(full)}`
+		: extra
+			? `${presetId}-x${fnv1aHex(extra)}`
+			: presetId;
 	return {
 		presetId,
 		label: preset.label,
 		prompt: full,
-		styleHash: `${presetId}-${fnv1aHex(full)}`,
+		styleHash,
 	};
 }
 
@@ -165,12 +173,17 @@ function resolveTableStylePrompt(config = {}, resolvedFormulaStyle = null) {
 		? config.tableCustomPrompt.trim()
 		: preset.instructions;
 	const full = extra ? `${base}\n\nAdditional user preferences:\n${extra}` : base;
+	const styleHash = presetId === "custom"
+		? `tbl-custom-${fnv1aHex(full)}`
+		: extra
+			? `tbl-${presetId}-x${fnv1aHex(extra)}`
+			: `tbl-${presetId}`;
 	return {
 		presetId,
 		effectivePresetId: presetId,
 		label: preset.label,
 		prompt: base,
-		styleHash: `tbl-${presetId}-${fnv1aHex(full)}`,
+		styleHash,
 	};
 }
 
@@ -226,11 +239,16 @@ function resolveImageStylePrompt(config = {}) {
 		: preset.instructions;
 	const extra = typeof config.extraInstructions === "string" ? config.extraInstructions.trim() : "";
 	const full = extra ? `${base}\n\nAdditional user preferences:\n${extra}` : base;
+	const styleHash = presetId === "custom"
+		? `fig-custom-${fnv1aHex(full)}`
+		: extra
+			? `fig-${presetId}-x${fnv1aHex(extra)}`
+			: `fig-${presetId}`;
 	return {
 		presetId,
 		label: preset.label,
 		prompt: base,
-		styleHash: `fig-${presetId}-${fnv1aHex(full)}`,
+		styleHash,
 	};
 }
 

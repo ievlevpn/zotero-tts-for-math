@@ -2198,7 +2198,11 @@ async function togglePopover(reader, doc, anchorBtn) {
 	}, [summaryTextEl, summaryPctEl]);
 	const coverageFill = h(doc, "div", { className: "tfm-bar-fill" });
 	const coverageTrack = h(doc, "div", { className: "tfm-bar-track", style: { marginTop: "5px" } }, [coverageFill]);
-	const headerSec = h(doc, "div", { className: "tfm-sec" }, [headerTop, coverageRow, coverageTrack]);
+	const otherStyleNoteEl = h(doc, "div", {
+		className: "tfm-row-between",
+		style: { display: "none", marginTop: "7px", fontSize: "11px", color: "var(--tfm-muted)" },
+	});
+	const headerSec = h(doc, "div", { className: "tfm-sec" }, [headerTop, coverageRow, coverageTrack, otherStyleNoteEl]);
 
 	// --- Section 2: Model, Style & Auto-enhance ---
 	const modelBtnLabel = h(doc, "span", { className: "tfm-select-label", textContent: getConfig().providerLabel });
@@ -2366,7 +2370,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 	let onStyleSelected = null;
 	let onTableStyleSelected = null;
 	let onImageStyleSelected = null;
-	const renderStyleMenu = (menuEl, order, presets, getSelectedId, setSelectedId, btnEl, btnLabelEl, getOnSelect) => {
+	let cachedCountsByPreset = { formula: {}, table: {}, image: {} };
+	const renderStyleMenu = (menuEl, order, presets, getSelectedId, setSelectedId, btnEl, btnLabelEl, getOnSelect, getCachedCount) => {
 		menuEl.replaceChildren();
 		const activeId = getSelectedId();
 		const activePreset = presets[activeId] || presets[order[0]];
@@ -2385,13 +2390,15 @@ async function togglePopover(reader, doc, anchorBtn) {
 			const preset = presets[id];
 			if (!preset) continue;
 			const isCur = id === activeId;
-			const itemBtn = makeMenuItem(preset.label, isCur, (ev) => {
+			const count = getCachedCount ? (Number(getCachedCount(id)) || 0) : 0;
+			const itemLabel = count > 0 ? `${preset.label} (${count})` : preset.label;
+			const itemBtn = makeMenuItem(itemLabel, isCur, (ev) => {
 				ev.stopPropagation();
 				setSelectedId(id);
 				btnLabelEl.textContent = preset.label;
 				if (preset.summary) btnEl.title = preset.summary;
 				menuEl.style.display = "none";
-				renderStyleMenu(menuEl, order, presets, getSelectedId, setSelectedId, btnEl, btnLabelEl, getOnSelect);
+				renderStyleMenu(menuEl, order, presets, getSelectedId, setSelectedId, btnEl, btnLabelEl, getOnSelect, getCachedCount);
 				const cb = getOnSelect();
 				if (cb) cb(id);
 			});
@@ -2414,7 +2421,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 		(id) => { selectedStyleId = id; },
 		styleBtn,
 		styleBtnLabel,
-		() => onStyleSelected
+		() => onStyleSelected,
+		(id) => cachedCountsByPreset.formula[id] || 0
 	);
 	const renderTableStyleMenuItems = () => renderStyleMenu(
 		tableStyleMenu,
@@ -2424,7 +2432,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 		(id) => { selectedTableStyleId = id; },
 		tableStyleBtn,
 		tableStyleBtnLabel,
-		() => onTableStyleSelected
+		() => onTableStyleSelected,
+		(id) => cachedCountsByPreset.table[id] || 0
 	);
 	const renderImageStyleMenuItems = () => renderStyleMenu(
 		imageStyleMenu,
@@ -2434,7 +2443,8 @@ async function togglePopover(reader, doc, anchorBtn) {
 		(id) => { selectedImageStyleId = id; },
 		imageStyleBtn,
 		imageStyleBtnLabel,
-		() => onImageStyleSelected
+		() => onImageStyleSelected,
+		(id) => cachedCountsByPreset.image[id] || 0
 	);
 	renderStyleMenuItems();
 	renderTableStyleMenuItems();
@@ -3041,6 +3051,58 @@ async function togglePopover(reader, doc, anchorBtn) {
 			summaryTextEl.textContent = parts.join(" · ");
 			summaryPctEl.textContent = allFormulas.length ? `${pct}%` : "";
 			coverageFill.style.width = `${pct}%`;
+
+			// Compute cached item counts per style preset so dropdown options show
+			// which styles already have cached data for this PDF (and offer a quick
+			// switch if the current style has 0 cached items while another has them).
+			const formulaHashes = {};
+			const tableHashes = {};
+			const imageHashes = {};
+			for (const id of mods.STYLE_ORDER) {
+				formulaHashes[id] = mods.resolveStylePrompt({ ...cfg, stylePreset: id }).styleHash;
+			}
+			for (const id of mods.TABLE_STYLE_ORDER) {
+				if (id === "match") continue;
+				tableHashes[id] = mods.resolveTableStylePrompt({ ...cfg, tableStylePreset: id }, stylesInfo.formulaStyle).styleHash;
+			}
+			for (const id of mods.IMAGE_STYLE_ORDER) {
+				imageHashes[id] = mods.resolveImageStylePrompt({ ...cfg, imageStylePreset: id }).styleHash;
+			}
+			const allStyleHashes = [...new Set([
+				...Object.values(formulaHashes),
+				...Object.values(tableHashes),
+				...Object.values(imageHashes),
+			])];
+			const countsByHash = await cacheStore.getStyleCounts(docKey, allStyleHashes);
+			cachedCountsByPreset = {
+				formula: Object.fromEntries(Object.entries(formulaHashes).map(([id, hsh]) => [id, countsByHash[hsh] || 0])),
+				table: Object.fromEntries(Object.entries(tableHashes).map(([id, hsh]) => [id, countsByHash[hsh] || 0])),
+				image: Object.fromEntries(Object.entries(imageHashes).map(([id, hsh]) => [id, countsByHash[hsh] || 0])),
+			};
+			renderStyleMenuItems();
+			renderTableStyleMenuItems();
+			renderImageStyleMenuItems();
+
+			const altFormulaStyles = mods.STYLE_ORDER
+				.filter((id) => id !== selectedStyleId && (cachedCountsByPreset.formula[id] || 0) > 0)
+				.map((id) => ({ id, label: mods.STYLE_PRESETS[id].label, count: cachedCountsByPreset.formula[id] }))
+				.sort((a, b) => b.count - a.count);
+			if (cachedCount === 0 && altFormulaStyles.length) {
+				const best = altFormulaStyles[0];
+				otherStyleNoteEl.replaceChildren(
+					h(doc, "span", { textContent: `${best.count} cached in ${best.label}` }),
+					h(doc, "button", {
+						type: "button",
+						className: "tfm-btn tfm-btn-ghost",
+						textContent: "Switch",
+						style: { padding: "1px 6px", fontSize: "11px", color: "var(--tfm-accent-fg)" },
+						onClick: () => { if (onStyleSelected) onStyleSelected(best.id); },
+					})
+				);
+				otherStyleNoteEl.style.display = "flex";
+			} else {
+				otherStyleNoteEl.style.display = "none";
+			}
 
 			lastKnownNumPages = numPages;
 			rangeFromIn.max = String(numPages);

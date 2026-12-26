@@ -1724,7 +1724,8 @@ test("supports independent Formula Style and Table Style presets without invalid
 
 	// Changing table style leaves formula styleHash untouched, while giving tables their own bucket
 	assert.equal(fNat.styleHash, styles.resolveStylePrompt({ stylePreset: "natural", tableStylePreset: "explain" }).styleHash);
-	assert.ok(tExplain.styleHash.startsWith("tbl-explain-"));
+	assert.equal(tExplain.styleHash, "tbl-explain");
+	assert.ok(styles.resolveTableStylePrompt({ stylePreset: "natural", tableStylePreset: "explain", extraInstructions: "Speak in German" }).styleHash.startsWith("tbl-explain-x"));
 	assert.notEqual(tExplain.styleHash, fNat.styleHash);
 	assert.notEqual(tExplain.styleHash, tLiteral.styleHash);
 	assert.equal(tMatch.styleHash, fNat.styleHash, "match mode shares formula cache bucket for backward compatibility");
@@ -1850,7 +1851,8 @@ test("opt-in figure/image enhancement detects standalone and labeled figures, fi
 
 	// Separate fig-* cache bucket & conditional system/user prompts
 	const figStyle = styles.resolveImageStylePrompt({ imageStylePreset: "explain" });
-	assert.ok(figStyle.styleHash.startsWith("fig-explain-"));
+	assert.equal(figStyle.styleHash, "fig-explain");
+	assert.ok(styles.resolveImageStylePrompt({ imageStylePreset: "explain", extraInstructions: "Speak in German" }).styleHash.startsWith("fig-explain-x"));
 	const sysNoImg = styles.buildSystemPrompt({ stylePreset: "natural" }, { hasTables: false, hasImages: false });
 	const sysWithImg = styles.buildSystemPrompt({ stylePreset: "natural", imageStylePreset: "explain" }, { hasTables: false, hasImages: true });
 	assert.ok(!sysNoImg.includes("orange=figure"));
@@ -2208,6 +2210,92 @@ test("paper-level notation heuristic, optional LLM parsing, glossary merge, and 
 	assert.equal(reloaded.llmExtracted, true);
 	assert.equal(reloaded.auto.length, 2);
 	assert.equal(reloaded.user.length, 2);
+});
+
+test("stable built-in styleHash recovers and consolidates legacy prompt-hashed cache buckets without mixing extraInstructions", async () => {
+	assert.equal(styles.resolveStylePrompt({ stylePreset: "natural" }).styleHash, "natural");
+	assert.equal(styles.resolveStylePrompt({ stylePreset: "intuitive" }).styleHash, "intuitive");
+	assert.ok(styles.resolveStylePrompt({ stylePreset: "natural", extraInstructions: "Russian" }).styleHash.startsWith("natural-x"));
+	assert.ok(styles.resolveStylePrompt({ stylePreset: "custom", customPrompt: "Read briefly" }).styleHash.startsWith("custom-"));
+
+	// Simulate an on-disk cache written by multiple older plugin versions (`natural-64fda6e5`, `natural-d5a35624`, `natural-c3f009d6`)
+	const legacyDoc = {
+		version: 1,
+		docKey: "docLegacy",
+		styles: {
+			"natural-64fda6e5": {
+				styleLabel: "Natural Spoken Math",
+				model: "old-model",
+				updatedAt: 1000,
+				usage: { calls: 1, exactCalls: 1, estimatedCalls: 0, inputTokens: 100, cachedInputTokens: 0, uncachedInputTokens: 100, outputTokens: 50, reasoningTokens: 0, totalTokens: 150, costUsd: 0, hasCostUsd: false },
+				formulas: {
+					k1: { kind: "inline", pageIndex: 0, rawText: "x", spokenText: "old ex" },
+					k2: { kind: "inline", pageIndex: 0, rawText: "y", spokenText: "why" },
+				},
+			},
+			"natural-d5a35624": {
+				styleLabel: "Natural Spoken Math",
+				model: "newer-model",
+				updatedAt: 2000,
+				usage: { calls: 1, exactCalls: 1, estimatedCalls: 0, inputTokens: 200, cachedInputTokens: 0, uncachedInputTokens: 200, outputTokens: 80, reasoningTokens: 0, totalTokens: 280, costUsd: 0, hasCostUsd: false },
+				formulas: {
+					k1: { kind: "inline", pageIndex: 0, rawText: "x", spokenText: "newer ex" },
+					k3: { kind: "display", pageIndex: 1, rawText: "a=b", spokenText: "a equals b" },
+				},
+			},
+			"natural-x12345678": {
+				styleLabel: "Natural Spoken Math",
+				model: "ru-model",
+				updatedAt: 3000,
+				formulas: {
+					k9: { kind: "inline", pageIndex: 0, rawText: "z", spokenText: "зет" },
+				},
+			},
+			"intuitive-e108cd2f": {
+				styleLabel: "Intuitive / Conceptual",
+				model: "m",
+				updatedAt: 2500,
+				formulas: {
+					k1: { kind: "inline", pageIndex: 0, rawText: "x", spokenText: "intuitive ex" },
+				},
+			},
+		},
+	};
+	const disk = new Map([["/leg/docLegacy.json", JSON.stringify(legacyDoc)]]);
+	const store = cache.createCacheStore({
+		dir: "/leg",
+		joinPath: (a, b) => `${a}/${b}`,
+		ensureDir: async () => {},
+		readText: async (p) => disk.get(p) ?? null,
+		writeText: async (p, text) => { disk.set(p, text); },
+		removeFile: async (p) => { disk.delete(p); },
+		listFiles: async () => [],
+	});
+
+	// Reading canonical "natural" merges both legacy buckets (newer wins on k1) and ignores `-x` Russian bucket
+	const entries = await store.getStyleEntries("docLegacy", "natural");
+	assert.deepEqual(entries, { k1: "newer ex", k2: "why", k3: "a equals b" });
+	assert.equal(entries.k9, undefined, "extraInstructions bucket (-x...) must never leak into default built-in bucket");
+
+	const usage = await store.getStyleUsage("docLegacy", "natural");
+	assert.equal(usage.calls, 2);
+	assert.equal(usage.totalTokens, 430);
+
+	// getStyleCounts sees recovered counts across all presets
+	const counts = await store.getStyleCounts("docLegacy", ["natural", "intuitive", "literal"]);
+	assert.deepEqual(counts, { natural: 3, intuitive: 1, literal: 0 });
+
+	// Writing a new formula to "natural" consolidates legacy buckets cleanly on disk
+	await store.putFormulas("docLegacy", "natural", [
+		{ key: "k4", kind: "inline", pageIndex: 2, rawText: "α", spokenText: "alpha" },
+	], { styleLabel: "Natural Spoken Math", model: "latest" });
+	await store.flush("docLegacy");
+	const saved = JSON.parse(disk.get("/leg/docLegacy.json"));
+	assert.ok(saved.styles["natural"], "canonical bucket created");
+	assert.equal(saved.styles["natural-64fda6e5"], undefined, "legacy bucket consolidated");
+	assert.equal(saved.styles["natural-d5a35624"], undefined, "legacy bucket consolidated");
+	assert.ok(saved.styles["natural-x12345678"], "extraInstructions bucket preserved untouched");
+	assert.equal(Object.keys(saved.styles["natural"].formulas).length, 4);
 });
 
 // --- Runner ----------------------------------------------------------------

@@ -14,6 +14,50 @@ function sanitizeDocKey(key) {
 	return String(key || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
 }
 
+// Canonical built-in preset buckets (e.g. `natural`, `intuitive`, `tbl-summary`,
+// `fig-explain`) automatically merge legacy prompt-hashed buckets (`natural-d5a35624`,
+// `natural-c3f009d6`, etc.) so caches created on older plugin versions are never
+// orphaned. Buckets with `-x<hash>` (extraInstructions) or `custom-*` stay isolated.
+function isCanonicalBuiltinStyleHash(styleHash) {
+	return typeof styleHash === "string" && /^(?:(?:tbl|fig)-)?(?!custom$)[a-z]+$/.test(styleHash);
+}
+
+function findLegacyStyleKeys(stylesObj, styleHash) {
+	if (!stylesObj || !isCanonicalBuiltinStyleHash(styleHash)) return [];
+	const re = new RegExp(`^${styleHash}-[0-9a-f]{8}$`);
+	return Object.keys(stylesObj)
+		.filter((k) => re.test(k))
+		.sort((a, b) => (Number(stylesObj[a]?.updatedAt) || 0) - (Number(stylesObj[b]?.updatedAt) || 0));
+}
+
+function getMatchingBuckets(doc, styleHash) {
+	if (!doc || !doc.styles || !styleHash) return [];
+	const out = [];
+	for (const k of findLegacyStyleKeys(doc.styles, styleHash)) {
+		if (doc.styles[k]) out.push(doc.styles[k]);
+	}
+	if (doc.styles[styleHash]) out.push(doc.styles[styleHash]);
+	return out;
+}
+
+function mergeUsageInto(target, src) {
+	if (!src || !src.calls) return target;
+	target.calls += Number(src.calls) || 0;
+	target.exactCalls += Number(src.exactCalls) || 0;
+	target.estimatedCalls += Number(src.estimatedCalls) || 0;
+	target.inputTokens += Number(src.inputTokens) || 0;
+	target.cachedInputTokens += Number(src.cachedInputTokens) || 0;
+	target.uncachedInputTokens += Number(src.uncachedInputTokens) || 0;
+	target.outputTokens += Number(src.outputTokens) || 0;
+	target.reasoningTokens += Number(src.reasoningTokens) || 0;
+	target.totalTokens += Number(src.totalTokens) || 0;
+	if (src.hasCostUsd) {
+		target.costUsd += Number(src.costUsd) || 0;
+		target.hasCostUsd = true;
+	}
+	return target;
+}
+
 function createEmptyUsageTotals() {
 	return {
 		calls: 0,
@@ -190,12 +234,15 @@ function createCacheStore(io) {
 
 	async function getStyleEntries(docKey, styleHash) {
 		const doc = await loadDoc(docKey);
-		const bucket = doc.styles[styleHash];
-		if (!bucket || typeof bucket.formulas !== "object") return {};
+		const buckets = getMatchingBuckets(doc, styleHash);
+		if (!buckets.length) return {};
 		const out = {};
-		for (const [k, v] of Object.entries(bucket.formulas)) {
-			if (v && typeof v.spokenText === "string") {
-				out[k] = v.spokenText;
+		for (const bucket of buckets) {
+			if (!bucket || typeof bucket.formulas !== "object") continue;
+			for (const [k, v] of Object.entries(bucket.formulas)) {
+				if (v && typeof v.spokenText === "string") {
+					out[k] = v.spokenText;
+				}
 			}
 		}
 		return out;
@@ -203,16 +250,19 @@ function createCacheStore(io) {
 
 	async function getStyleFormulaRecords(docKey, styleHash) {
 		const doc = await loadDoc(docKey);
-		const bucket = doc.styles[styleHash];
-		if (!bucket || typeof bucket.formulas !== "object") return {};
+		const buckets = getMatchingBuckets(doc, styleHash);
+		if (!buckets.length) return {};
 		const out = {};
-		for (const [k, v] of Object.entries(bucket.formulas)) {
-			if (v && typeof v.spokenText === "string") {
-				out[k] = {
-					spokenText: v.spokenText,
-					model: v.model || bucket.model || "",
-					edited: !!v.edited,
-				};
+		for (const bucket of buckets) {
+			if (!bucket || typeof bucket.formulas !== "object") continue;
+			for (const [k, v] of Object.entries(bucket.formulas)) {
+				if (v && typeof v.spokenText === "string") {
+					out[k] = {
+						spokenText: v.spokenText,
+						model: v.model || bucket.model || "",
+						edited: !!v.edited,
+					};
+				}
 			}
 		}
 		return out;
@@ -222,21 +272,43 @@ function createCacheStore(io) {
 	// cross-page reuse of identical inline formulas across separate runs / JIT.
 	async function getVisualIndex(docKey, styleHash) {
 		const doc = await loadDoc(docKey);
-		const bucket = doc.styles[styleHash];
+		const buckets = getMatchingBuckets(doc, styleHash);
 		const out = new Map();
-		if (!bucket || typeof bucket.formulas !== "object") return out;
-		for (const v of Object.values(bucket.formulas)) {
-			if (!v || v.kind !== "inline" || !v.visualHash || typeof v.spokenText !== "string") continue;
-			const raw = String(v.rawText || "").trim();
-			if (raw && raw.length <= 40) {
-				out.set(`${raw}\0${v.visualHash}`, v.spokenText);
+		for (const bucket of buckets) {
+			if (!bucket || typeof bucket.formulas !== "object") continue;
+			for (const v of Object.values(bucket.formulas)) {
+				if (!v || v.kind !== "inline" || !v.visualHash || typeof v.spokenText !== "string") continue;
+				const raw = String(v.rawText || "").trim();
+				if (raw && raw.length <= 40) {
+					out.set(`${raw}\0${v.visualHash}`, v.spokenText);
+				}
 			}
 		}
 		return out;
 	}
 
-	async function putFormulas(docKey, styleHash, entries, meta = {}) {
+	async function getStyleCounts(docKey, styleHashes) {
 		const doc = await loadDoc(docKey);
+		const out = {};
+		for (const sh of styleHashes || []) {
+			const buckets = getMatchingBuckets(doc, sh);
+			if (!buckets.length) {
+				out[sh] = 0;
+				continue;
+			}
+			const keys = new Set();
+			for (const b of buckets) {
+				if (b?.formulas && typeof b.formulas === "object") {
+					for (const k of Object.keys(b.formulas)) keys.add(k);
+				}
+			}
+			out[sh] = keys.size;
+		}
+		return out;
+	}
+
+	function consolidateLegacyIntoCanonical(doc, styleHash, meta = {}) {
+		const legacyKeys = findLegacyStyleKeys(doc.styles, styleHash);
 		if (!doc.styles[styleHash]) {
 			doc.styles[styleHash] = {
 				styleLabel: meta.styleLabel || "",
@@ -246,8 +318,32 @@ function createCacheStore(io) {
 				formulas: {},
 			};
 		}
-		const bucket = doc.styles[styleHash];
-		if (!bucket.usage) bucket.usage = createEmptyUsageTotals();
+		const target = doc.styles[styleHash];
+		if (!target.usage) target.usage = createEmptyUsageTotals();
+		if (!legacyKeys.length) return target;
+
+		const mergedFormulas = {};
+		const mergedUsage = createEmptyUsageTotals();
+		for (const lk of legacyKeys) {
+			const lb = doc.styles[lk];
+			if (lb?.formulas && typeof lb.formulas === "object") {
+				Object.assign(mergedFormulas, lb.formulas);
+			}
+			mergeUsageInto(mergedUsage, lb?.usage);
+			if (!target.styleLabel && lb?.styleLabel) target.styleLabel = lb.styleLabel;
+			if (!target.model && lb?.model) target.model = lb.model;
+			delete doc.styles[lk];
+		}
+		Object.assign(mergedFormulas, target.formulas || {});
+		mergeUsageInto(mergedUsage, target.usage);
+		target.formulas = mergedFormulas;
+		target.usage = mergedUsage;
+		return target;
+	}
+
+	async function putFormulas(docKey, styleHash, entries, meta = {}) {
+		const doc = await loadDoc(docKey);
+		const bucket = consolidateLegacyIntoCanonical(doc, styleHash, meta);
 		bucket.updatedAt = Date.now();
 		if (meta.styleLabel) bucket.styleLabel = meta.styleLabel;
 		if (meta.model) bucket.model = meta.model;
@@ -307,6 +403,9 @@ function createCacheStore(io) {
 		if (styleHash) {
 			const doc = await loadDoc(docKey);
 			delete doc.styles[styleHash];
+			for (const lk of findLegacyStyleKeys(doc.styles, styleHash)) {
+				delete doc.styles[lk];
+			}
 			if (Object.keys(doc.styles).length === 0) {
 				memory.delete(docKey);
 				try { await io.removeFile(pathFor(docKey)); } catch {}
@@ -331,25 +430,16 @@ function createCacheStore(io) {
 
 	async function getStyleUsage(docKey, styleHash) {
 		const doc = await loadDoc(docKey);
-		const bucket = doc.styles[styleHash];
-		if (!bucket?.usage) return createEmptyUsageTotals();
-		return { ...createEmptyUsageTotals(), ...bucket.usage };
+		const buckets = getMatchingBuckets(doc, styleHash);
+		const combined = createEmptyUsageTotals();
+		for (const b of buckets) mergeUsageInto(combined, b?.usage);
+		return combined;
 	}
 
 	async function recordCallUsage(docKey, styleHash, usage, meta = {}) {
 		if (!usage) return;
 		const doc = await loadDoc(docKey);
-		if (!doc.styles[styleHash]) {
-			doc.styles[styleHash] = {
-				styleLabel: meta.styleLabel || "",
-				model: meta.model || "",
-				updatedAt: Date.now(),
-				usage: createEmptyUsageTotals(),
-				formulas: {},
-			};
-		}
-		const bucket = doc.styles[styleHash];
-		if (!bucket.usage) bucket.usage = createEmptyUsageTotals();
+		const bucket = consolidateLegacyIntoCanonical(doc, styleHash, meta);
 		addUsageTotals(bucket.usage, usage);
 		bucket.updatedAt = Date.now();
 		await saveDoc(docKey, doc);
@@ -406,6 +496,7 @@ function createCacheStore(io) {
 		loadDoc,
 		getStyleEntries,
 		getStyleFormulaRecords,
+		getStyleCounts,
 		getStyleUsage,
 		getVisualIndex,
 		getDocNotation,
