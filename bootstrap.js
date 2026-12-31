@@ -80,6 +80,19 @@ let onRenderToolbar = null;
 const protoPatches = []; // { proto, name, original }
 // Per-internalReader active SDT overlay restore handles
 const activeOverlays = new WeakMap();
+// Per-internalReader overlay fingerprint from the most recent Read Aloud build.
+// Used to invalidate OpenReader v1.18.3+'s per-tab segment cache ONLY when our
+// overlay actually changed (preserving instant cache hits on unchanged replays).
+const lastSegmentedOverlayFingerprint = new WeakMap();
+// Per-internalReader re-entrancy depth for our own internal `_loadSDT()` calls
+// so our `_loadSDT` hook never recurses during enhancement or popover scans.
+const internalSdtLoadDepth = new WeakMap();
+// Per-internalReader flag indicating we already prepared the overlay for the
+// current pending Read Aloud start (`mgr.active && !mgr.segments`), preventing
+// double preparation when both `_requestReadAloudSegments` and `_loadSDT` fire.
+const preparedForActivePlay = new WeakSet();
+// Per-internalReader in-flight Read Aloud overlay preparation promise
+const activeReadAloudPrep = new WeakMap();
 // Per-internalReader precomputed slowdown lookup index (pageIndex -> topBlock -> targets)
 const readerSlowdownIndex = new WeakMap();
 const speedSyncInProgress = new WeakSet();
@@ -778,13 +791,44 @@ async function putItemsToStyleCaches(docKey, items, stylesInfo, meta = {}) {
 	}
 }
 
+async function loadSdtInternal(internal) {
+	if (!internal || typeof internal._loadSDT !== "function") return null;
+	const prev = internalSdtLoadDepth.get(internal) || 0;
+	internalSdtLoadDepth.set(internal, prev + 1);
+	try {
+		return waive(await internal._loadSDT());
+	} finally {
+		const next = (internalSdtLoadDepth.get(internal) || 1) - 1;
+		if (next <= 0) internalSdtLoadDepth.delete(internal);
+		else internalSdtLoadDepth.set(internal, next);
+	}
+}
+
+function invalidateOpenReaderCacheIfOverlayChanged(internal, nextFingerprint) {
+	if (!internal) return false;
+	const prevFingerprint = lastSegmentedOverlayFingerprint.get(internal);
+	if (prevFingerprint === nextFingerprint) return false;
+	lastSegmentedOverlayFingerprint.set(internal, nextFingerprint);
+	// OpenReader v1.18.3+ reuses its cached prepared segments whenever
+	// `prepared.collection === internal._readAloudSegments` and `sourceKey`
+	// matches. Because our overlay mutates SDT `node.text` in place, clearing
+	// `_readAloudSegments` forces a clean rebuild whenever our overlay changed,
+	// while leaving it intact on unchanged replays so OpenReader's cache hits.
+	try {
+		if (internal._readAloudSegments) {
+			internal._readAloudSegments = null;
+		}
+	} catch {}
+	return true;
+}
+
 async function applyOverlayForReader(reader, internal, sdt) {
 	restoreOverlay(internal);
 	const cfg = getConfig();
-	if (!cfg.enabled) return { applied: 0, total: 0, formulas: [] };
+	if (!cfg.enabled) return { applied: 0, total: 0, formulas: [], fingerprint: "off" };
 
 	const structure = waive(sdt?.structure);
-	if (!structure) return { applied: 0, total: 0, formulas: [] };
+	if (!structure) return { applied: 0, total: 0, formulas: [], fingerprint: "off" };
 
 	const formulas = await getCachedFormulasForSDT(internal, sdt, cfg);
 	const docKey = await getDocKey(reader);
@@ -801,6 +845,7 @@ async function applyOverlayForReader(reader, internal, sdt) {
 	const findProseFixes = (useEnglishBuiltins || customRules.length)
 		? (text) => mods.findProsePronunciationFixes(text, customRules, useEnglishBuiltins)
 		: null;
+	const fingerprint = mods.computeOverlayFingerprint(cfg, stylesInfo, descriptions, { useEnglishBuiltins });
 	const result = await mods.applyDescriptionsToSDTAsync(structure, formulas, descriptions, {
 		clone: (val) => cloneIntoReader(val, reader),
 		findProseFixes,
@@ -814,7 +859,7 @@ async function applyOverlayForReader(reader, internal, sdt) {
 			waive(sdt.mapper)?.clearCache?.();
 		} catch {}
 	}
-	return { applied: result.totalApplied, total: formulas.length, formulas };
+	return { applied: result.totalApplied, total: formulas.length, formulas, fingerprint };
 }
 
 function yieldToEventLoop() {
@@ -1064,7 +1109,7 @@ async function enhanceReaderFormulas(reader, options = {}) {
 
 	// Ensure SDT is loaded and inspect cached formula list (never disturbs active
 	// Read Aloud overlay when every formula on the requested pages is already cached).
-	const sdt = waive(await internal._loadSDT());
+	const sdt = await loadSdtInternal(internal);
 	if (!sdt?.structure) {
 		throw new Error("Zotero Structured Document Text (SDT) is not available for this PDF.");
 	}
@@ -1559,7 +1604,7 @@ function scheduleJitPrefetch(reader, internal, fromPageIndex) {
 		let pagesToQueue = [];
 		let untrackAbort = null;
 		try {
-			const sdt = waive(await internal._loadSDT());
+			const sdt = await loadSdtInternal(internal);
 			const docKey = await getDocKey(reader);
 			const stylesInfo = resolveStylesForConfig(cfg);
 			const allFormulas = sdt?.structure ? await getCachedFormulasForSDT(internal, sdt, cfg) : null;
@@ -1749,85 +1794,174 @@ function syncReadAloudSegmentSpeed(internal, mgr) {
 
 // --- Read Aloud Prototype Hooks (OpenReader + Native Compatible) -----------
 
+async function prepareOverlayForReadAloud(ownerReader, self, preloadedSdt = null) {
+	if (!ownerReader || !self) return preloadedSdt;
+	const existingPrep = activeReadAloudPrep.get(self);
+	if (existingPrep) return await existingPrep;
+
+	const task = (async () => {
+		const cfg = getConfig();
+		if (!running || !cfg.enabled) {
+			restoreOverlay(self);
+			invalidateOpenReaderCacheIfOverlayChanged(self, "off");
+			preparedForActivePlay.add(self);
+			return preloadedSdt;
+		}
+		try {
+			const sdt = preloadedSdt || await loadSdtInternal(self);
+			if (sdt?.structure) {
+				const startPage = getStartPageForReadAloud(ownerReader, self);
+				// If a background enhancement job (e.g. Whole PDF) already covers
+				// startPage, prioritize startPage in its queue and start Read Aloud
+				// immediately with everything already cached — newly completed batches
+				// stream into upcoming segments live via hotUpdateUpcomingSegments.
+				if (activeJobCoversPage(ownerReader, startPage)) {
+					activeJobs.get(ownerReader)?.prioritizePage?.(startPage);
+				} else if (cfg.autoJit && isProviderConfigured(cfg)) {
+					let untrackStartAbort = null;
+					try {
+						const docKey = await getDocKey(ownerReader);
+						const stylesInfo = resolveStylesForConfig(cfg);
+						const startFormulas = await getCachedFormulasForSDT(self, sdt, cfg, new Set([startPage]));
+						const existing = await loadCachedEntriesForItems(docKey, startFormulas, stylesInfo);
+						const startNeedsWork = startFormulas.some((f) => !Object.prototype.hasOwnProperty.call(existing, f.key));
+						if (startNeedsWork) {
+							const startupPages = new Set([startPage]);
+							if (mods.isCliProtocol(cfg.protocol) && cfg.prefetchPages > 0) {
+								const pdfInfo = getPdfApp(ownerReader);
+								const numPages = Number(pdfInfo?.app?.pdfDocument?.numPages) || 0;
+								if (startPage + 1 < numPages && !activeJobCoversPage(ownerReader, startPage + 1)) {
+									startupPages.add(startPage + 1);
+								}
+							}
+							const startAbort = createAbortController();
+							untrackStartAbort = trackAbortController(ownerReader, startAbort);
+							setToolbarBusy(ownerReader, true);
+							await enhanceReaderFormulas(ownerReader, {
+								pageFilter: startupPages,
+								signal: startAbort.signal,
+							});
+						}
+					} catch (e) {
+						if (e?.name !== "AbortError") {
+							Zotero.debug(`TTS for Math: JIT start-page enhance skipped - ${e}`);
+						}
+					} finally {
+						if (untrackStartAbort) untrackStartAbort();
+						if (!activeJobs.has(ownerReader)) setToolbarBusy(ownerReader, false);
+					}
+				}
+
+				const applied = await applyOverlayForReader(ownerReader, self, sdt);
+				invalidateOpenReaderCacheIfOverlayChanged(self, applied.fingerprint);
+				updateToolbarBadge(ownerReader);
+				lastSpokenPage.set(ownerReader, startPage);
+				scheduleJitPrefetch(ownerReader, self, startPage);
+			}
+			preparedForActivePlay.add(self);
+			return sdt;
+		} catch (e) {
+			Zotero.debug(`TTS for Math: Read Aloud overlay prep error - ${e}`);
+			return preloadedSdt;
+		}
+	})();
+
+	activeReadAloudPrep.set(self, task);
+	try {
+		return await task;
+	} finally {
+		if (activeReadAloudPrep.get(self) === task) activeReadAloudPrep.delete(self);
+	}
+}
+
 function attachReadAloudHooks(reader) {
 	const internal = waive(reader?._internalReader);
 	if (!internal || internal._type !== "pdf") return false;
+
+	// Hook `_loadSDT` so our math overlay runs BEFORE OpenReader v1.18.3+'s
+	// `buildBatchedSegments` and per-tab cache check even when OpenReader loads
+	// or updates after TTS for Math (when OpenReader's `_requestReadAloudSegments`
+	// wrapper sits outside ours and invokes `original` on a synthetic `isolatedReader`).
+	const loadProto = ownerProtoOf(internal, "_loadSDT");
+	if (loadProto) {
+		shadowMethod(loadProto, "_loadSDT", (original) => function (...args) {
+			const pending = Reflect.apply(original, this, args);
+			if (!running) return pending;
+			const self = waive(this);
+			if (!self || self._type !== "pdf") return pending;
+			if ((internalSdtLoadDepth.get(self) || 0) > 0) return pending;
+			if (preparedForActivePlay.has(self)) return pending;
+
+			const mgr = waive(self._readAloudManager);
+			if (!mgr?.active || mgr.segments) return pending;
+
+			const ownerReader = getReaderByInternal(self);
+			const win = ownerReader?._iframeWindow;
+			if (!ownerReader || !win || isDead(win)) return pending;
+
+			const run = async () => {
+				const rawSdt = await pending;
+				const sdt = waive(rawSdt);
+				const curMgr = waive(self._readAloudManager);
+				if (sdt && curMgr?.active && !curMgr.segments && !preparedForActivePlay.has(self)) {
+					await prepareOverlayForReadAloud(ownerReader, self, sdt);
+				}
+				return rawSdt;
+			};
+
+			return Cu
+				? new win.Promise(Cu.exportFunction((resolve, reject) => {
+					run().then(resolve, reject);
+				}, win))
+				: run();
+		});
+	}
 
 	const reqProto = ownerProtoOf(internal, "_requestReadAloudSegments");
 	if (reqProto) {
 		shadowMethod(reqProto, "_requestReadAloudSegments", (original) => function (...args) {
 			const self = waive(this);
 			const ownerReader = getReaderByInternal(self);
-			const win = ownerReader?._iframeWindow;
+			// OpenReader v1.18.3+ invokes `original` on a synthetic `isolatedReader`
+			// inside `buildBatchedSegments` (`ownerReader === null`). Pass straight
+			// through without disturbing overlays.
+			if (!ownerReader) {
+				return Reflect.apply(original, this, args);
+			}
+			const win = ownerReader._iframeWindow;
 			const cfg = getConfig();
 
-			if (!running || !cfg.enabled || !ownerReader || !win || isDead(win)) {
+			if (!running || !cfg.enabled || !win || isDead(win)) {
 				restoreOverlay(self);
+				invalidateOpenReaderCacheIfOverlayChanged(self, "off");
+				return Reflect.apply(original, this, args);
+			}
+
+			// If `_loadSDT` already prepared the overlay for this start (e.g.
+			// OpenReader ran outer, awaited `_loadSDT`, then fell back to native
+			// for a small document), pass directly through without preparing twice.
+			if (preparedForActivePlay.has(self)) {
 				return Reflect.apply(original, this, args);
 			}
 
 			const run = async () => {
+				await prepareOverlayForReadAloud(ownerReader, self);
 				try {
-					const sdt = waive(await self._loadSDT());
-					if (sdt?.structure) {
-						const startPage = getStartPageForReadAloud(ownerReader, self);
-						// If a background enhancement job (e.g. Whole PDF) already covers
-						// startPage, prioritize startPage in its queue and start Read Aloud
-						// immediately with everything already cached — newly completed batches
-						// stream into upcoming segments live via hotUpdateUpcomingSegments.
-						if (activeJobCoversPage(ownerReader, startPage)) {
-							activeJobs.get(ownerReader)?.prioritizePage?.(startPage);
-						} else if (cfg.autoJit && isProviderConfigured(cfg)) {
-							let untrackStartAbort = null;
-							try {
-								const docKey = await getDocKey(ownerReader);
-								const stylesInfo = resolveStylesForConfig(cfg);
-								const startFormulas = await getCachedFormulasForSDT(self, sdt, cfg, new Set([startPage]));
-								const existing = await loadCachedEntriesForItems(docKey, startFormulas, stylesInfo);
-								const startNeedsWork = startFormulas.some((f) => !Object.prototype.hasOwnProperty.call(existing, f.key));
-								if (startNeedsWork) {
-									const startupPages = new Set([startPage]);
-									if (mods.isCliProtocol(cfg.protocol) && cfg.prefetchPages > 0) {
-										const pdfInfo = getPdfApp(ownerReader);
-										const numPages = Number(pdfInfo?.app?.pdfDocument?.numPages) || 0;
-										if (startPage + 1 < numPages && !activeJobCoversPage(ownerReader, startPage + 1)) {
-											startupPages.add(startPage + 1);
-										}
-									}
-									const startAbort = createAbortController();
-									untrackStartAbort = trackAbortController(ownerReader, startAbort);
-									setToolbarBusy(ownerReader, true);
-									await enhanceReaderFormulas(ownerReader, {
-										pageFilter: startupPages,
-										signal: startAbort.signal,
-									});
-								}
-							} catch (e) {
-								if (e?.name !== "AbortError") {
-									Zotero.debug(`TTS for Math: JIT start-page enhance skipped - ${e}`);
-								}
-							} finally {
-								if (untrackStartAbort) untrackStartAbort();
-								if (!activeJobs.has(ownerReader)) setToolbarBusy(ownerReader, false);
-							}
-						}
-
-						await applyOverlayForReader(ownerReader, self, sdt);
-						updateToolbarBadge(ownerReader);
-						lastSpokenPage.set(ownerReader, startPage);
-						scheduleJitPrefetch(ownerReader, self, startPage);
+					return await Reflect.apply(original, this, args);
+				} finally {
+					if (!waive(self._readAloudManager)?.segments) {
+						preparedForActivePlay.delete(self);
 					}
-				} catch (e) {
-					Zotero.debug(`TTS for Math: _requestReadAloudSegments prep error - ${e}`);
 				}
-				return await Reflect.apply(original, this, args);
 			};
 
 			// Return a Promise owned by the reader iframe's compartment so callers
 			// inside reader.js (and OpenReader) can `.then()` it across Xrays.
-			return new win.Promise(Cu.exportFunction((resolve, reject) => {
-				run().then(resolve, reject);
-			}, win));
+			return Cu
+				? new win.Promise(Cu.exportFunction((resolve, reject) => {
+					run().then(resolve, reject);
+				}, win))
+				: run();
 		});
 	}
 
@@ -1841,6 +1975,7 @@ function attachReadAloudHooks(reader) {
 				for (const r of readers) {
 					const intr = waive(r?._internalReader);
 					if (waive(intr?._readAloudManager) === waive(this)) {
+						preparedForActivePlay.delete(intr);
 						restoreOverlay(intr);
 					}
 				}
@@ -1858,6 +1993,9 @@ function attachReadAloudHooks(reader) {
 				if (running) {
 					const self = waive(this);
 					const mgr = waive(self._readAloudManager);
+					if (mgr?.segments) {
+						preparedForActivePlay.delete(self);
+					}
 					if (mgr?.active) {
 						syncReadAloudSegmentSpeed(self, mgr);
 					}
@@ -2836,7 +2974,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		notStatusEl.textContent = "Scanning…";
 		try {
 			const intr = waive(reader?._internalReader);
-			const sdt = intr ? waive(await intr._loadSDT()) : null;
+			const sdt = intr ? await loadSdtInternal(intr) : null;
 			const docKey = await getDocKey(reader);
 			if (sdt?.structure) {
 				const res = await ensurePaperNotation(docKey, sdt, cfg, { forceLlm: true });
@@ -2994,7 +3132,7 @@ async function togglePopover(reader, doc, anchorBtn) {
 		try {
 			const cfg = getConfig();
 			const internal = waive(reader?._internalReader);
-			const sdt = internal ? waive(await internal._loadSDT()) : null;
+			const sdt = internal ? await loadSdtInternal(internal) : null;
 			if (!sdt?.structure) {
 				summaryTextEl.textContent = "SDT not ready yet for this PDF.";
 				summaryPctEl.textContent = "";
@@ -3757,7 +3895,7 @@ async function startup({ id, version, rootURI }) {
 			const intr = waive(reader?._internalReader);
 			if (intr && waive(intr._readAloudManager)?.active) {
 				(async () => {
-					const sdt = waive(await intr._loadSDT());
+					const sdt = await loadSdtInternal(intr);
 					if (!running || !sdt?.structure) return;
 					const cfg = getConfig();
 					const formulas = await getCachedFormulasForSDT(intr, sdt, cfg);
@@ -3798,7 +3936,14 @@ function shutdown({ id }) {
 					ctrl.speed = baseSpeed;
 				}
 			} catch {}
+			preparedForActivePlay.delete(intr);
 			restoreOverlay(intr);
+			try {
+				const mgr = waive(intr._readAloudManager);
+				if (!mgr?.active && intr._readAloudSegments) {
+					intr._readAloudSegments = null;
+				}
+			} catch {}
 		}
 		const ui = readerUI.get(reader);
 		removeToolbarElementsFromDoc(ui?.doc || getReaderToolbarDocument(reader));

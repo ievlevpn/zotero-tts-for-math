@@ -5,6 +5,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const vm = require("node:vm");
 
 const styles = require("./styles.js");
 const lexicon = require("./lexicon.js");
@@ -2296,6 +2297,297 @@ test("stable built-in styleHash recovers and consolidates legacy prompt-hashed c
 	assert.equal(saved.styles["natural-d5a35624"], undefined, "legacy bucket consolidated");
 	assert.ok(saved.styles["natural-x12345678"], "extraInstructions bucket preserved untouched");
 	assert.equal(Object.keys(saved.styles["natural"].formulas).length, 4);
+});
+
+test("computeOverlayFingerprint is order-independent and changes on any overlay mutation", () => {
+	const cfg = {
+		enabled: true,
+		includeDisplay: true,
+		includeInline: true,
+		includeTables: true,
+		includeImages: false,
+		customPronunciations: "Lie = lee",
+	};
+	const s1 = {
+		formulaStyle: { styleHash: "natural" },
+		tableStyle: { styleHash: "tbl-explain" },
+		imageStyle: { styleHash: "fig-explain" },
+	};
+	const fpA = formulas.computeOverlayFingerprint(cfg, s1, { k2: "two", k1: "one" }, { useEnglishBuiltins: true });
+	const fpB = formulas.computeOverlayFingerprint(cfg, s1, { k1: "one", k2: "two" }, { useEnglishBuiltins: true });
+	assert.equal(fpA, fpB, "same entries in different key order must produce identical fingerprint");
+	assert.equal(formulas.computeOverlayFingerprint({ ...cfg, enabled: false }, s1, { k1: "one" }), "off");
+
+	assert.notEqual(fpA, formulas.computeOverlayFingerprint(cfg, s1, { k1: "one", k2: "TWO" }, { useEnglishBuiltins: true }), "changed spokenText");
+	assert.notEqual(fpA, formulas.computeOverlayFingerprint(cfg, s1, { k1: "one", k2: "two", k3: "three" }, { useEnglishBuiltins: true }), "added formula");
+	assert.notEqual(fpA, formulas.computeOverlayFingerprint(cfg, { ...s1, formulaStyle: { styleHash: "intuitive" } }, { k1: "one", k2: "two" }, { useEnglishBuiltins: true }), "style switched");
+	assert.notEqual(fpA, formulas.computeOverlayFingerprint({ ...cfg, customPronunciations: "Lie = lee\nEuler = oiler" }, s1, { k1: "one", k2: "two" }, { useEnglishBuiltins: true }), "pronunciation rule changed");
+	assert.notEqual(fpA, formulas.computeOverlayFingerprint(cfg, s1, { k1: "one", k2: "two" }, { useEnglishBuiltins: false }), "english lexicon toggled");
+});
+
+test("hotUpdateSegmentsList preserves OpenReader v1.18.3+ lazy sourcePosition getters on unrelated pages", () => {
+	let unrelatedGetterCalls = 0;
+	const makeLazySeg = (text, topBlock, pageIndex, isUnrelated) => {
+		const seg = { text, position: { start: [topBlock, 0, 0], end: [topBlock, 0, text.length] } };
+		Object.defineProperty(seg, "sourcePosition", {
+			get() {
+				if (isUnrelated) unrelatedGetterCalls++;
+				return { pageIndex };
+			},
+		});
+		return seg;
+	};
+
+	const segments = [
+		makeLazySeg("Active sentence on page 0.", 0, 0, true),
+		makeLazySeg("Next sentence on page 0.", 1, 0, true),
+		makeLazySeg("x^2 + y^2 = z^2", 2, 1, false),
+		makeLazySeg("Unrelated paragraph on page 2.", 3, 2, true),
+		makeLazySeg("Another unrelated paragraph on page 50.", 99, 50, true),
+	];
+	const pageFormulas = [{ key: "d1", kind: "display", pageIndex: 1, blockRef: [2], rawText: "x^2 + y^2 = z^2" }];
+	const updated = formulas.hotUpdateSegmentsList(segments, 0, 1, { d1: "x squared plus y squared equals z squared" }, pageFormulas);
+	assert.equal(updated, 1);
+	assert.equal(segments[2].text, "x squared plus y squared equals z squared");
+	assert.equal(unrelatedGetterCalls, 0, "must never trigger lazy sourcePosition getters on unrelated blocks/pages");
+});
+
+test("bootstrap Read Aloud hooks inject math overlay and invalidate OpenReader v1.18.4 cache in BOTH plugin load orders", async () => {
+	const bootstrapSrc = fs.readFileSync(path.join(__dirname, "bootstrap.js"), "utf8");
+
+	async function runScenario(openReaderLoadsAfter) {
+		const prefMap = new Map([
+			["extensions.zotero.ttsForMath.enabled", true],
+			["extensions.zotero.ttsForMath.autoJit", false],
+			["extensions.zotero.ttsForMath.stylePreset", "natural"],
+			["extensions.zotero.ttsForMath.useLocalLexicon", false],
+			["extensions.zotero.ttsForMath.customPronunciationsJson", "[]"],
+		]);
+		const diskCache = new Map();
+
+		class FakeReadAloudManager {
+			constructor(onRequestSegments, onStateChanged) {
+				this.active = false;
+				this.paused = true;
+				this.segments = null;
+				this.lang = "en";
+				this.segmentGranularity = "sentence";
+				this._onRequestSegments = onRequestSegments;
+				this._onStateChanged = onStateChanged;
+			}
+			activate() {
+				this.active = true;
+				this.paused = false;
+				this.segments = null;
+				return this._onRequestSegments();
+			}
+			setSegments(list) {
+				this.segments = list;
+				this._onStateChanged();
+			}
+			deactivate() {
+				this.active = false;
+				this.segments = null;
+			}
+		}
+
+		class FakeInternalReader {
+			constructor(sdt) {
+				this._type = "pdf";
+				this._sdt = sdt;
+				this._readAloudSegments = null;
+				this._readAloudManager = new FakeReadAloudManager(
+					() => this._requestReadAloudSegments(),
+					() => this._onReadAloudEngineStateChanged()
+				);
+			}
+			async _loadSDT() {
+				return this._sdt;
+			}
+			async _requestReadAloudSegments() {
+				const sdt = await this._loadSDT();
+				const segs = sdt.structure.content.map((b, i) => ({
+					text: (b.content || []).map((n) => n.text || "").join(""),
+					position: { start: [i, 0, 0], end: [i, 0, 1] },
+				}));
+				this._readAloudSegments = { segments: segs };
+				this._readAloudManager.setSegments(segs);
+			}
+			_onReadAloudEngineStateChanged() {}
+		}
+
+		const sdt = {
+			structure: {
+				content: [
+					{ type: "math", content: [makeTextNode("E=mc^2", {}, 0, 72, 700)], anchor: { pageRects: [[0, [72, 700, 130, 712]]] } },
+				],
+			},
+			mapper: { clearCache() {} },
+		};
+		const discovered = formulas.extractFormulasFromSDT(sdt.structure, { includeDisplay: true, includeInline: true, includeTables: true, includeImages: false });
+		assert.equal(discovered.length, 1);
+		const fKey = discovered[0].key;
+
+		const internal = new FakeInternalReader(sdt);
+		const fakeReader = {
+			type: "pdf",
+			itemID: 42,
+			_internalReader: internal,
+			_iframeWindow: { Promise },
+		};
+
+		// Realistic OpenReader v1.18.4 segment-preparation shadow:
+		// 1) awaits `this._loadSDT()` on real `internal`
+		// 2) reuses cached collection if `prepared.collection === this._readAloudSegments`
+		// 3) otherwise invokes `original` on a synthetic `isolatedReader` (NOT in Zotero.Reader._readers!)
+		let openReaderBuilds = 0;
+		let openReaderCacheHits = 0;
+		const orCache = new WeakMap();
+		function installOpenReaderV1184() {
+			const origReq = FakeInternalReader.prototype._requestReadAloudSegments;
+			FakeInternalReader.prototype._requestReadAloudSegments = async function () {
+				const loadedSdt = await this._loadSDT();
+				const prepared = orCache.get(this);
+				if (prepared && prepared.collection === this._readAloudSegments) {
+					openReaderCacheHits++;
+					this._readAloudManager.setSegments(prepared.collection.segments);
+					return;
+				}
+				openReaderBuilds++;
+				const isolatedReader = {
+					_readAloudManager: { active: true, lang: "en", segmentGranularity: "sentence", setSegments() {} },
+					_sdt: { structure: { content: loadedSdt.structure.content.slice() } },
+					_loadSDT() { return this._sdt; },
+					_readAloudSegments: null,
+				};
+				await origReq.call(isolatedReader);
+				this._readAloudSegments = isolatedReader._readAloudSegments;
+				orCache.set(this, { collection: this._readAloudSegments });
+				this._readAloudManager.setSegments(this._readAloudSegments.segments);
+			};
+		}
+
+		const sandbox = {
+			console,
+			Promise,
+			Map,
+			Set,
+			WeakMap,
+			WeakSet,
+			Date,
+			Math,
+			JSON,
+			Object,
+			Array,
+			String,
+			Number,
+			Boolean,
+			RegExp,
+			Error,
+			Reflect,
+			setTimeout,
+			clearTimeout,
+			Zotero: {
+				DataDirectory: { dir: "/mock-data" },
+				Prefs: {
+					get: (k) => prefMap.get(k),
+					set: (k, v) => prefMap.set(k, v),
+				},
+				Items: {
+					getAsync: async () => ({ attachmentHash: "doc-hash-1", key: "K1", libraryID: 1 }),
+				},
+				Reader: {
+					_readers: [fakeReader],
+					registerEventListener() {},
+					unregisterEventListener() {},
+				},
+				PreferencePanes: { register: async () => "pane-1", unregister() {} },
+				debug() {},
+			},
+			IOUtils: {
+				makeDirectory: async () => {},
+				readUTF8: async (p) => {
+					if (!diskCache.has(p)) throw new Error("ENOENT");
+					return diskCache.get(p);
+				},
+				writeUTF8: async (p, text) => { diskCache.set(p, text); },
+				remove: async (p) => { diskCache.delete(p); },
+				getChildren: async () => [],
+				exists: async (p) => diskCache.has(p),
+			},
+			PathUtils: { join: (...parts) => parts.join("/") },
+			Services: {
+				scriptloader: {
+					loadSubScriptWithOptions(uri, { target }) {
+						const fname = uri.split("/").pop();
+						const modSrc = fs.readFileSync(path.join(__dirname, fname), "utf8");
+						vm.runInNewContext(modSrc, target);
+					},
+				},
+			},
+		};
+
+		// Populate disk cache with initial natural spoken formula
+		const cacheFile = "/mock-data/tts-for-math-cache/doc-hash-1.json";
+		diskCache.set(cacheFile, JSON.stringify({
+			version: 1,
+			docKey: "doc-hash-1",
+			styles: {
+				natural: {
+					styleLabel: "Natural Spoken Math",
+					formulas: { [fKey]: { kind: "display", pageIndex: 0, rawText: "E=mc^2", spokenText: "E equals m c squared" } },
+				},
+				intuitive: {
+					styleLabel: "Intuitive / Conceptual",
+					formulas: { [fKey]: { kind: "display", pageIndex: 0, rawText: "E=mc^2", spokenText: "mass energy equivalence" } },
+				},
+			},
+		}));
+
+		if (!openReaderLoadsAfter) installOpenReaderV1184();
+
+		vm.runInNewContext(bootstrapSrc + "\nthis.__startup = startup; this.__shutdown = shutdown;", sandbox);
+		await sandbox.__startup({ id: "tts-for-math@local", rootURI: "file:///" });
+
+		if (openReaderLoadsAfter) installOpenReaderV1184();
+
+		// Play #1: must inject math enhancement regardless of plugin load order!
+		await internal._readAloudManager.activate();
+		assert.equal(internal._readAloudManager.segments[0].text, "E equals m c squared", `loadOrder=${openReaderLoadsAfter}: Play #1 must speak enhanced math`);
+		assert.equal(openReaderBuilds, 1);
+		assert.equal(openReaderCacheHits, 0);
+
+		// Stop -> raw SDT restored cleanly
+		internal._readAloudManager.deactivate();
+		assert.equal(sdt.structure.content[0].content[0].text, "E=mc^2", "deactivate restores raw SDT");
+
+		// Play #2 with NOTHING changed -> must hit OpenReader's per-tab cache while still speaking math!
+		await internal._readAloudManager.activate();
+		assert.equal(internal._readAloudManager.segments[0].text, "E equals m c squared", `loadOrder=${openReaderLoadsAfter}: Play #2 preserves enhanced math`);
+		assert.equal(openReaderBuilds, 1, `loadOrder=${openReaderLoadsAfter}: unchanged replay must reuse OpenReader cache`);
+		assert.equal(openReaderCacheHits, 1);
+
+		// Stop, switch style to Intuitive, Play #3 -> MUST invalidate OpenReader cache and speak new style!
+		internal._readAloudManager.deactivate();
+		prefMap.set("extensions.zotero.ttsForMath.stylePreset", "intuitive");
+		await internal._readAloudManager.activate();
+		assert.equal(internal._readAloudManager.segments[0].text, "mass energy equivalence", `loadOrder=${openReaderLoadsAfter}: Play #3 must rebuild with new style`);
+		assert.equal(openReaderBuilds, 2);
+
+		// Stop, disable TTS for Math, Play #4 -> MUST invalidate OpenReader cache and speak raw SDT!
+		internal._readAloudManager.deactivate();
+		prefMap.set("extensions.zotero.ttsForMath.enabled", false);
+		await internal._readAloudManager.activate();
+		assert.equal(internal._readAloudManager.segments[0].text, "E=mc^2", `loadOrder=${openReaderLoadsAfter}: Play #4 disabled must restore raw SDT`);
+		assert.equal(openReaderBuilds, 3);
+
+		internal._readAloudManager.deactivate();
+		sandbox.__shutdown({ id: "tts-for-math@local" });
+	}
+
+	// Test BOTH plugin load orders!
+	await runScenario(false); // OpenReader loaded first, TTS for Math second
+	await runScenario(true);  // TTS for Math loaded first, OpenReader updated/loaded second!
 });
 
 // --- Runner ----------------------------------------------------------------

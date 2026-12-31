@@ -1902,15 +1902,22 @@ function hotUpdateSegmentsList(segments, activeIdx, pageIndex, descriptionsByKey
 	for (let i = safeStart; i < segments.length; i++) {
 		const seg = unwrap(segments[i]);
 		if (!seg || typeof seg.text !== "string") continue;
-		const sp = unwrap(seg.sourcePosition);
-		if (!sp || sp.pageIndex !== pageIndex) continue;
 
+		// Filter by plain `seg.position.start[0]` BEFORE accessing `seg.sourcePosition`
+		// so we never trigger OpenReader v1.18.3+'s lazy `sourcePosition` getters
+		// on segments belonging to unrelated blocks/pages.
 		const pos = unwrap(seg.position);
 		const posStart = unwrap(pos?.start);
 		const topBlock = posStart?.[0];
 		if (!Number.isInteger(topBlock)) continue;
 
 		const displayEntries = displayByTopBlock.get(topBlock);
+		const inlineEntries = inlineByTopBlock.get(topBlock);
+		if (!displayEntries && !inlineEntries) continue;
+
+		const sp = unwrap(seg.sourcePosition);
+		if (sp && Number.isInteger(sp.pageIndex) && sp.pageIndex !== pageIndex) continue;
+
 		const matchedDisplay = displayEntries
 			? displayEntries.find((d) => posMatchesBlockRef(posStart, d.blockRef))
 			: null;
@@ -1924,9 +1931,9 @@ function hotUpdateSegmentsList(segments, activeIdx, pageIndex, descriptionsByKey
 				seg.text = nextText;
 				updatedCount++;
 			}
-		} else if (inlineByTopBlock.has(topBlock)) {
+		} else if (inlineEntries) {
 			let updated = seg.text;
-			for (const rep of inlineByTopBlock.get(topBlock)) {
+			for (const rep of inlineEntries) {
 				if (!rep.rawText || !posMatchesBlockRef(posStart, rep.blockRef)) continue;
 				updated = replaceInlineInSegmentText(updated, rep.rawText, rep.spokenText, rep.context);
 			}
@@ -2144,6 +2151,52 @@ function computeBreathingPauseMs(prevSeg, nextSeg, slowdownIndex, cfg, opts = {}
 	return pauseMs;
 }
 
+function fnv1a32(str, seed = 0x811c9dc5) {
+	let h = seed >>> 0;
+	for (let i = 0; i < str.length; i++) {
+		h ^= str.charCodeAt(i);
+		h = Math.imul(h, 0x01000193) >>> 0;
+	}
+	return h >>> 0;
+}
+
+// Deterministic fingerprint of the active SDT overlay state for a PDF tab.
+// Used to decide whether OpenReader v1.18.3+'s per-tab segment cache can be
+// safely reused (same fingerprint) or must be invalidated so fresh segments
+// are built from the newly overlaid SDT.
+function computeOverlayFingerprint(cfg, stylesInfo, descriptions = {}, opts = {}) {
+	if (!cfg || cfg.enabled === false) return "off";
+	const useEnglish = !!opts.useEnglishBuiltins;
+	const parts = [
+		"on",
+		stylesInfo?.formulaStyle?.styleHash || "",
+		stylesInfo?.tableStyle?.styleHash || "",
+		stylesInfo?.imageStyle?.styleHash || "",
+		cfg.includeDisplay ? "1" : "0",
+		cfg.includeInline ? "1" : "0",
+		cfg.includeTables ? "1" : "0",
+		cfg.includeImages ? "1" : "0",
+		useEnglish ? "1" : "0",
+		String(cfg.customPronunciations || ""),
+	];
+	const keys = descriptions && typeof descriptions === "object"
+		? Object.keys(descriptions).sort()
+		: [];
+	let h = fnv1a32(parts.join("\u001f"));
+	let count = 0;
+	for (let i = 0; i < keys.length; i++) {
+		const k = keys[i];
+		const v = descriptions[k];
+		if (typeof v !== "string") continue;
+		count++;
+		h = fnv1a32(k, h);
+		h = fnv1a32("\u0000", h);
+		h = fnv1a32(v, h);
+		h = fnv1a32("\u0001", h);
+	}
+	return `on:${count}:${h.toString(16).padStart(8, "0")}`;
+}
+
 if (typeof module !== "undefined" && module.exports) {
 	module.exports = {
 		parseTextMap,
@@ -2170,6 +2223,7 @@ if (typeof module !== "undefined" && module.exports) {
 		computeEffectivePlaybackSpeed,
 		getSegmentBlockTarget,
 		computeBreathingPauseMs,
+		computeOverlayFingerprint,
 		makeFormulaKey,
 		getBlockFullText,
 		isMathUnicodeCode,
